@@ -1,4 +1,5 @@
 /target/
+/.codegraph/
 *.db
 *.db-wal
 *.db-shm
