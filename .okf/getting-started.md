@@ -1,0 +1,71 @@
+---
+type: Reference
+title: wardbox Overview & Getting Started
+description: Core purpose, repository layout, build commands, and security invariants for wardbox.
+tags:
+  - overview
+  - architecture
+  - security
+keywords:
+  - wardbox
+  - mail
+  - calendar
+  - mcp
+  - prompt-injection
+  - hitl
+  - sqlite
+  - rust
+covers:
+  - Cargo.toml
+  - AGENTS.md
+  - mise.toml
+  - src/lib.rs
+  - src/main.rs
+  - src/config.rs
+  - src/demo.rs
+status: stable
+generated:
+  by: human:brixtonpham
+  at: '2026-12-03T08:40:00Z'
+sources:
+  - id: wardbox-cargo
+    resource: Cargo.toml
+    title: wardbox crate manifest
+  - id: wardbox-agents
+    resource: AGENTS.md
+    title: wardbox repository rules and layout
+---
+
+# Overview
+
+`wardbox` is a single-binary, local-first Rust Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway targeting Claude Code, OpenClaw, Codex, OpenCode, and Cursor.[^wardbox-agents] It runs with `#![forbid(unsafe_code)]` on Rust 1.88+ and is dual-licensed under `MIT OR Apache-2.0` with zero CLA.[^wardbox-cargo]
+
+# Module Map
+
+| Module | Concept | Primary Responsibility |
+|---|---|---|
+| `src/store.rs` | [Store](/architecture/store.md) | SQLite WAL + CJK-aware FTS5 (`trigram` + `unicode61`), `pending_actions`, `undo_journal`, `audit_log` |
+| `src/sanitize.rs` | [Sanitizer](/architecture/sanitize.md) | Pre-LLM DOM+CSS firewall, invisible Unicode/homoglyph stripping, EchoLeak killer, CJK MIME decoding |
+| `src/calendar.rs` | [Calendar](/architecture/calendar.md) | RFC 5545 parser, CLDR Windows-to-IANA `TZID` normalization, deterministic `RRULE`/`EXDATE` free/busy |
+| `src/policy.rs` | [Policy](/architecture/policy.md) | 4-Ring Capability Engine (`read`, `organize`, `draft`, `dispatch`), SHA-256 digests, risk warnings, `ATTENDEE` gating |
+| `src/sync.rs` | [Sync](/architecture/sync.md) | IMAP/SMTP/JMAP/CalDAV sync, APAC provider quirks, per-account `socks5h://` proxy, BYO-GCP OAuth |
+| `src/mcp.rs` | [MCP Gateway](/architecture/mcp.md) | Compact `<15 KB` JSON-RPC 2.0 server (`stdio` + `Streamable HTTP`) and cross-domain scheduling |
+| `src/web.rs` | [HITL Web Console](/architecture/web.md) | Ephemeral `127.0.0.1` approval UI with per-run bearer token, strict CSP, and `<iframe sandbox="">` |
+
+# Non-Negotiable Invariants
+
+1. `#![forbid(unsafe_code)]` across the entire crate.[^wardbox-cargo]
+2. Never bundle a shared Google OAuth Client ID; see [Zero-CASA BYO OAuth](/decisions/zero-casa-byo-oauth.md).
+3. Never expose `EXPUNGE`, permanent delete, or direct unapproved send/RSVP tools in MCP `tools/list`; see [Four-Ring Outbox Security](/decisions/four-ring-outbox-security.md).
+4. Keep default MCP `tools/list` schema strictly under `15 KB`; see [Custom Compact MCP Protocol](/decisions/custom-compact-mcp-protocol.md).
+5. Default local search uses SQLite WAL + FTS5 trigram/CJK without mandatory vector runtimes; see [SQLite Trigram FTS5 Default](/decisions/sqlite-trigram-fts5-default.md).
+
+# Verification Commands
+
+```bash
+mise run check   # cargo fmt --check, clippy --all-targets -- -D warnings, cargo test
+mise run demo    # zero-credential live security and scheduling sandbox
+```
+
+[^wardbox-cargo]: wardbox crate manifest (`Cargo.toml`)
+[^wardbox-agents]: wardbox repository rules and layout (`AGENTS.md`)

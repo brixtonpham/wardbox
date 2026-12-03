@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: wardbox
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            ext: tar.gz
+            bin: wardbox
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            ext: tar.gz
+            bin: wardbox
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            ext: zip
+            bin: wardbox.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          PKG="wardbox-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${PKG}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = "wardbox-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist\$pkg" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\${{ matrix.bin }}" "dist\$pkg\"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "dist\$pkg\"
+          Compress-Archive -Path "dist\$pkg" -DestinationPath "dist\$pkg.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/wardbox-*.${{ matrix.ext }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Compute SHA256 checksums and Homebrew formula snippet
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          cd artifacts
+          sha256sum wardbox-* > SHA256SUMS.txt
+
+          SHA_MAC_ARM=$(awk '/aarch64-apple-darwin\.tar\.gz$/ {print $1}' SHA256SUMS.txt)
+          SHA_MAC_X64=$(awk '/x86_64-apple-darwin\.tar\.gz$/ {print $1}' SHA256SUMS.txt)
+          SHA_LINUX_X64=$(awk '/x86_64-unknown-linux-gnu\.tar\.gz$/ {print $1}' SHA256SUMS.txt)
+
+          cat > wardbox.rb <<EOF
+          class Wardbox < Formula
+            desc "Local-first Rust Mail & Calendar daemon, CLI, and prompt-injection-safe MCP gateway"
+            homepage "https://github.com/brixtonpham/wardbox"
+            version "${VERSION}"
+            license any_of: ["MIT", "Apache-2.0"]
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/brixtonpham/wardbox/releases/download/${TAG}/wardbox-${TAG}-aarch64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/brixtonpham/wardbox/releases/download/${TAG}/wardbox-${TAG}-x86_64-apple-darwin.tar.gz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.intel?
+                url "https://github.com/brixtonpham/wardbox/releases/download/${TAG}/wardbox-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${SHA_LINUX_X64}"
+              end
+            end
+
+            def install
+              bin.install "wardbox"
+            end
+
+            test do
+              assert_match "wardbox", shell_output("#{bin}/wardbox --version")
+            end
+          end
+          EOF
+
+          cat > RELEASE_NOTES.md <<EOF
+          ## wardbox ${TAG}
+
+          Local-first Rust Mail & Calendar daemon, Unix CLI (\`--json\`), and prompt-injection-safe MCP gateway for AI agents.
+
+          ### Prebuilt Binaries
+
+          - macOS Apple Silicon (\`aarch64-apple-darwin\`)
+          - macOS Intel (\`x86_64-apple-darwin\`)
+          - Linux x86_64 (\`x86_64-unknown-linux-gnu\`)
+          - Windows x86_64 (\`x86_64-pc-windows-msvc\`)
+
+          ### SHA256 Checksums
+
+          \`\`\`
+          $(cat SHA256SUMS.txt)
+          \`\`\`
+
+          ### Homebrew Formula Snippet
+
+          Save \`wardbox.rb\` to your Homebrew tap (e.g. \`brixtonpham/homebrew-tap/Formula/wardbox.rb\`) and run:
+
+          \`\`\`bash
+          brew install brixtonpham/tap/wardbox
+          \`\`\`
+          EOF
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --title "wardbox ${GITHUB_REF_NAME}" \
+            --notes-file artifacts/RELEASE_NOTES.md \
+            artifacts/wardbox-*.tar.gz \
+            artifacts/wardbox-*.zip \
+            artifacts/SHA256SUMS.txt \
+            artifacts/wardbox.rb
