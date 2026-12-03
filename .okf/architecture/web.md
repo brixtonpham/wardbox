@@ -1,7 +1,7 @@
 ---
 type: Component
-title: Ephemeral Localhost HITL Approval Console
-description: Ephemeral 127.0.0.1 Axum web console for out-of-band human inspection and approval of queued outbox intents, hardened with per-run bearer token, strict CSP, and sandboxed iframe preview.
+title: Ephemeral Localhost Console (Astryx-Styled 5-View Studio)
+description: Ephemeral 127.0.0.1 Axum web studio for out-of-band human inspection, Inbox/Calendar browsing, Firewall/Undo auditing, and Ring 4 outbox approval, hardened with per-run bearer token, zero-JS strict CSP, and sandboxed iframe preview.
 tags:
   - architecture
   - security
@@ -13,16 +13,19 @@ keywords:
   - axum
   - hitl
   - outbox approval
+  - inbox reader
+  - calendar agenda
   - bearer token
   - csp
   - iframe sandbox
   - html preview
+  - wardbox ui
 covers:
   - src/web.rs
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T08:42:00Z'
+  at: '2026-12-03T17:25:00Z'
 sources:
   - id: wardbox-agents
     resource: AGENTS.md
@@ -34,17 +37,30 @@ sources:
 
 # Overview
 
-`src/web.rs` provides an optional, ephemeral localhost (`127.0.0.1`) HTTP console built on `axum` so humans can visually inspect `ammonia`-sanitized email previews and approve or reject queued Ring 4 (`dispatch`) intents out-of-band in their own browser — without maintaining a Tauri or GPUI desktop GUI.[^wardbox-agents][^wardbox-cargo]
+`src/web.rs` provides an optional, ephemeral localhost (`127.0.0.1`) HTTP console built on `axum` — launched via `wardbox ui` or `wardbox web` — so humans can inspect `ammonia`-sanitized emails, browse expanded RFC 5545 calendar agendas and free/busy slots, audit firewall detections and reversible undo logs, verify Ring 0–4 MCP readiness, and approve or reject queued Ring 4 (`dispatch`) outbox intents out-of-band in their own browser — without maintaining a Tauri or GPUI desktop GUI.[^wardbox-agents][^wardbox-cargo]
 
 For why wardbox avoids shipping a desktop GUI client, see [Headless Daemon Over Desktop GUI](/decisions/headless-daemon-over-gui.md).
+
+# Views & Routes
+
+All state-changing routes require POST with the per-run bearer token (query parameter or `Authorization: Bearer`) and redirect cleanly back to the active view and `?theme=light|dark` state with zero client-side JavaScript:
+
+| View / Route | Purpose |
+|---|---|
+| `/?view=outbox` (`POST /outbox/{id}/approve`, `/reject`) | Ring 4 HITL approval queue with status filters (`pending`, `approved`, `rejected`, `all`), recipient/Bcc badges, canonical SHA-256 hash verification, and `<iframe sandbox="">` preview |
+| `/?view=inbox` (`POST /inbox/{id}/archive`, `/tag`) | Split-pane mailbox with live SQLite FTS5 CJK/EN search + latency readout, prompt-injection firewall alert banners, and reversible Archive/Tag triage |
+| `/?view=calendar` | Expanded 14-day RFC 5545 agenda with CLDR timezone badges, `RECURRENCE-ID` override pills, `.ics` external-invite firewall advisories, and 45-minute Free/Busy available slots |
+| `/?view=firewall` (`POST /undo/{id}`) | Consolidated pre-LLM firewall alerts, 1-click reversible Undo Journal, and local audit log |
+| `/?view=mcp` | 4-Ring Capability Security Matrix, live MCP `tools/list` schema size comparison against Google's 551 KB baseline, and copy-ready stdio configs |
+| `GET /preview/{id}` | Sandboxed `ammonia`-cleaned HTML preview rendered inside `<iframe sandbox="">` |
 
 # Hardening Controls
 
 | Control | Purpose |
 |---|---|
-| **Loopback Bind Only (`127.0.0.1`)** | Never exposes the approval console on LAN or public interfaces |
+| **Loopback Bind Only (`127.0.0.1`)** | Never exposes the console on LAN or public interfaces |
 | **Per-Run Random Bearer Token** | Prevents cross-origin / local-process CSRF or silent approval from untrusted browser tabs or agents |
-| **Strict HTTP `Content-Security-Policy`** | Blocks remote scripts, external images/tracking pixels, and inline script execution |
+| **Zero-JS Strict HTTP `Content-Security-Policy`** | `default-src 'none'; style-src 'unsafe-inline'; frame-src 'self'` — zero JavaScript, zero external fonts/CDNs, blocks remote scripts and tracking pixels |
 | **`<iframe sandbox="">` Email Preview** | Isolates rendered HTML drafts/emails inside a fully sandboxed iframe with zero script or form privileges |
 | **Canonical SHA-256 Verification** | Displays recipient lists, `Bcc` flags, secret-risk warnings, and the canonical SHA-256 digest from [Policy](/architecture/policy.md) before approving a row in [Store](/architecture/store.md) |
 

@@ -137,6 +137,15 @@ enum Commands {
         #[arg(long)]
         token: Option<String>,
     },
+    /// Launch the localhost Astryx Mail, Calendar, Firewall & HITL Outbox Studio
+    Ui {
+        #[arg(long)]
+        sample: bool,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long, value_enum, default_value_t = CapabilityRing::Dispatch)]
+        ring: CapabilityRing,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -526,6 +535,10 @@ async fn main() -> Result<()> {
             } else {
                 serve_stdio(store, ring).await?;
             }
+        }
+        Commands::Ui { sample, port, ring } => {
+            let store = open_store(cli.db.as_ref(), sample)?;
+            serve_web(store, port, ring).await?;
         }
     }
 

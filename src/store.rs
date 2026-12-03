@@ -449,6 +449,19 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn list_recent_messages(&self, limit: usize) -> Result<Vec<MessageRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, thread_id, account_id, folder, subject, sender, recipients_json, date_iso,
+                    visible_text, framed_text, safe_html, alerts_json, tags_json, is_read, is_archived
+             FROM messages ORDER BY date_iso DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.clamp(1, 200) as i64], map_message_record)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn list_messages_with_alerts(&self, limit: usize) -> Result<Vec<MessageRecord>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(

@@ -532,6 +532,138 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
     let updated = store.get_outbox_item(&seed.staged_outbox_id).unwrap();
     assert_eq!(updated.status, "rejected");
 
+    // Inbox view with CJK FTS5 search query returns 200, CJK hit, latency in ms, and zero JS
+    let inbox_resp = client
+        .get(format!("http://{addr}/"))
+        .query(&[
+            ("token", token.as_str()),
+            ("view", "inbox"),
+            ("q", "安全审计"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inbox_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        inbox_resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        STRICT_CSP
+    );
+    let inbox_html = inbox_resp.text().await.unwrap();
+    assert!(inbox_html.contains("关于 Q4 预算审批与安全审计进度"));
+    assert!(inbox_html.contains(" ms</strong>"));
+    assert!(!inbox_html.contains("<script"));
+
+    // Calendar view returns 200 with expanded events, CLDR tz, override, advisory, and free/busy
+    let cal_resp = client
+        .get(format!("http://{addr}/?token={token}&view=calendar"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cal_resp.status(), reqwest::StatusCode::OK);
+    let cal_html = cal_resp.text().await.unwrap();
+    assert!(cal_html.contains("Engineering Daily Standup"));
+    assert!(cal_html.contains("America/New_York"));
+    assert!(cal_html.contains("Override"));
+    assert!(cal_html.contains("UntrustedExternalInvite"));
+    assert!(cal_html.contains("Available Meeting Slots"));
+
+    // Firewall, MCP, and Dark Theme views return 200 with strict CSP
+    for (view, expected) in [
+        ("firewall", "Reversible Undo Journal"),
+        ("mcp", "4-Ring Security Matrix"),
+    ] {
+        let resp = client
+            .get(format!(
+                "http://{addr}/?token={token}&view={view}&theme=dark"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            STRICT_CSP
+        );
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("data-theme=\"dark\""));
+        assert!(body.contains(expected));
+        assert!(!body.contains("<script"));
+    }
+
+    // POST /inbox/{id}/archive writes undo_journal entry, then POST /undo/{tx_id} rolls it back
+    let archive_resp = client
+        .post(format!("http://{addr}/inbox/msg-q4-sync/archive"))
+        .form(&[("token", token.as_str()), ("theme", "light")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(archive_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let location = archive_resp
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(location.contains("msg=archived-msg-q4-sync"));
+    assert!(location.contains("undo_tx="));
+
+    let archived_msg = store
+        .get_thread("msg-q4-sync")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "msg-q4-sync")
+        .unwrap();
+    assert!(archived_msg.is_archived);
+
+    let undo_entries = store.list_undo_entries(10).unwrap();
+    let archive_tx = undo_entries
+        .iter()
+        .find(|u| u.action == "mail_archive" && u.target_id == "msg-q4-sync")
+        .expect("undo_journal entry created for archive");
+    assert!(archive_tx.undone_at.is_none());
+
+    let undo_resp = client
+        .post(format!("http://{addr}/undo/{}", archive_tx.tx_id))
+        .form(&[("token", token.as_str()), ("view", "inbox")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undo_resp.status(), reqwest::StatusCode::SEE_OTHER);
+
+    let restored_msg = store
+        .get_thread("msg-q4-sync")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "msg-q4-sync")
+        .unwrap();
+    assert!(!restored_msg.is_archived);
+
+    // POST /inbox/{id}/tag adds tag & records undo entry
+    let tag_resp = client
+        .post(format!("http://{addr}/inbox/msg-q4-sync/tag"))
+        .form(&[("token", token.as_str()), ("tag", "priority-review")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tag_resp.status(), reqwest::StatusCode::SEE_OTHER);
+    let tagged_msg = store
+        .get_thread("msg-q4-sync")
+        .unwrap()
+        .into_iter()
+        .find(|m| m.id == "msg-q4-sync")
+        .unwrap();
+    assert!(tagged_msg.tags.iter().any(|t| t == "priority-review"));
+
     handle.abort();
 }
 
