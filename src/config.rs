@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -12,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::policy::CapabilityRing;
 
 pub const DEFAULT_GOOGLE_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub const DEFAULT_MICROSOFT_TENANT: &str = "common";
+pub const DEFAULT_MICROSOFT_GRAPH_CALENDAR_VIEW_URL: &str =
+    "https://graph.microsoft.com/v1.0/me/calendarView";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ProviderQuirks {
@@ -127,7 +131,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
             daily_mb_cap_recommended: 1024,
             auth_method: "oauth2",
         },
-        notes: "Uses OAuth2 XOAUTH2 for IMAP/SMTP. Windows TZIDs in incoming .ics invites are automatically normalized via CLDR.",
+        notes: "Uses BYO Microsoft Entra ID OAuth2 (`wardbox auth microsoft --setup`) for Microsoft Graph Calendar & IMAP/SMTP XOAUTH2. Windows TZIDs in incoming .ics invites and Graph events are automatically normalized via CLDR.",
     },
     ProviderPreset {
         id: "proton-bridge",
@@ -472,9 +476,32 @@ pub struct AccountConfig {
     #[serde(default)]
     pub oauth_refresh_token_ref: Option<String>,
     #[serde(default)]
+    pub oauth_access_token_ref: Option<String>,
+    #[serde(default)]
     pub oauth_token_url: Option<String>,
+    /// Read-only `.ics` / `webcal://` calendar subscription URLs (Proton Calendar, Google secret address, etc.).
+    #[serde(default)]
+    pub ics_urls: Vec<String>,
+    /// Optional override for Microsoft Graph calendarView endpoint (defaults to `/v1.0/me/calendarView` on OAuth Outlook accounts).
+    #[serde(default)]
+    pub microsoft_graph_url: Option<String>,
+    /// Optional Microsoft Entra tenant slug (`common`, `consumers`, `organizations`, domain, or tenant UUID).
+    #[serde(default)]
+    pub microsoft_tenant: Option<String>,
+    /// Enable local macOS Calendar.app sync via JXA (`osascript`, macOS only).
+    #[serde(default)]
+    pub apple_calendar: bool,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
+}
+
+/// Resolved BYO OAuth2 refresh credentials where `client_secret` is optional
+/// (required for Google Desktop OAuth, omitted for Microsoft Entra public-client PKCE).
+#[derive(Debug)]
+pub struct ResolvedOAuthCreds {
+    pub client_id: SecretString,
+    pub client_secret: Option<SecretString>,
+    pub refresh_token: SecretString,
 }
 
 impl Default for AccountConfig {
@@ -498,7 +525,12 @@ impl Default for AccountConfig {
             oauth_client_id_ref: None,
             oauth_client_secret_ref: None,
             oauth_refresh_token_ref: None,
+            oauth_access_token_ref: None,
             oauth_token_url: None,
+            ics_urls: Vec::new(),
+            microsoft_graph_url: None,
+            microsoft_tenant: None,
+            apple_calendar: false,
             circuit_breaker: CircuitBreakerConfig::default(),
         }
     }
@@ -525,11 +557,28 @@ impl AccountConfig {
             ("oauth_client_id_ref", &self.oauth_client_id_ref),
             ("oauth_client_secret_ref", &self.oauth_client_secret_ref),
             ("oauth_refresh_token_ref", &self.oauth_refresh_token_ref),
+            ("oauth_access_token_ref", &self.oauth_access_token_ref),
         ] {
             if let Some(secret_ref) = value {
                 validate_secret_ref(secret_ref)
                     .with_context(|| format!("invalid {field} on account `{}`", self.id))?;
             }
+        }
+        for feed_url in &self.ics_urls {
+            validate_calendar_feed_url(feed_url)
+                .with_context(|| format!("invalid ics_urls entry on account `{}`", self.id))?;
+        }
+        if let Some(caldav_url) = &self.caldav_url {
+            validate_calendar_feed_url(caldav_url)
+                .with_context(|| format!("invalid caldav_url on account `{}`", self.id))?;
+        }
+        if let Some(graph_url) = &self.microsoft_graph_url {
+            validate_calendar_feed_url(graph_url)
+                .with_context(|| format!("invalid microsoft_graph_url on account `{}`", self.id))?;
+        }
+        if let Some(tenant) = &self.microsoft_tenant {
+            validate_microsoft_tenant(tenant)
+                .with_context(|| format!("invalid microsoft_tenant on account `{}`", self.id))?;
         }
         if self.imap_tls == Some(false) {
             let host = self.effective_imap_host().unwrap_or("");
@@ -609,11 +658,126 @@ impl AccountConfig {
             .or_else(|| self.preset().and_then(|p| p.caldav_url))
     }
 
+    /// Resolves the effective CalDAV URL; leaves explicit `caldav_url` untouched,
+    /// and expands the `gmail` preset base `https://apidata.googleusercontent.com/caldav/v2/`
+    /// with `{email}/events`.
+    pub fn resolved_caldav_url(&self) -> Option<String> {
+        if let Some(explicit) = self
+            .caldav_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit.to_string());
+        }
+        let preset_url = self.preset().and_then(|p| p.caldav_url)?;
+        if preset_url == "https://apidata.googleusercontent.com/caldav/v2/" {
+            let email = self.email.trim();
+            if !email.is_empty() {
+                return Some(format!("{preset_url}{email}/events"));
+            }
+        }
+        Some(preset_url.to_string())
+    }
+
     pub fn effective_oauth_token_url(&self) -> &str {
         self.oauth_token_url
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(DEFAULT_GOOGLE_OAUTH_TOKEN_URL)
+    }
+
+    pub fn effective_microsoft_tenant(&self) -> &str {
+        self.microsoft_tenant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_MICROSOFT_TENANT)
+    }
+
+    /// Returns explicit `microsoft_graph_url` if set, else the default Graph `/me/calendarView`
+    /// URL when this is an Outlook/Microsoft 365 account with an OAuth token ref configured.
+    pub fn effective_microsoft_graph_url(&self) -> Option<&str> {
+        if let Some(explicit) = self
+            .microsoft_graph_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(explicit);
+        }
+        let is_outlook = self.provider.eq_ignore_ascii_case("outlook")
+            || self.preset().is_some_and(|p| p.id == "outlook");
+        let has_oauth =
+            self.oauth_refresh_token_ref.is_some() || self.oauth_access_token_ref.is_some();
+        if is_outlook && has_oauth {
+            Some(DEFAULT_MICROSOFT_GRAPH_CALENDAR_VIEW_URL)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the OAuth2 token endpoint URL: explicit `oauth_token_url` > Microsoft Entra
+    /// token URL (when Microsoft/Outlook config is present) > `DEFAULT_GOOGLE_OAUTH_TOKEN_URL`.
+    pub fn resolved_oauth_token_url(&self) -> Result<String> {
+        if let Some(explicit) = self
+            .oauth_token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(explicit.to_string());
+        }
+        let is_microsoft = self.microsoft_graph_url.is_some()
+            || self.microsoft_tenant.is_some()
+            || self.provider.eq_ignore_ascii_case("outlook")
+            || self.preset().is_some_and(|p| p.id == "outlook");
+        if is_microsoft {
+            microsoft_oauth_token_url(self.effective_microsoft_tenant())
+        } else {
+            Ok(DEFAULT_GOOGLE_OAUTH_TOKEN_URL.to_string())
+        }
+    }
+
+    pub fn resolve_oauth_access_token_with_fnox_config(
+        &self,
+        fnox_config_path: Option<&Path>,
+    ) -> Result<Option<SecretString>> {
+        let Some(token_ref) = &self.oauth_access_token_ref else {
+            return Ok(None);
+        };
+        resolve_secret_ref_with_fnox_config(token_ref, fnox_config_path).map(Some)
+    }
+
+    /// Resolves BYO OAuth2 refresh credentials where `oauth_client_secret_ref` is optional
+    /// (required for Google Desktop OAuth, omitted for Microsoft Entra public-client PKCE).
+    pub fn resolve_oauth_creds_optional_secret(
+        &self,
+        fnox_config_path: Option<&Path>,
+    ) -> Result<Option<ResolvedOAuthCreds>> {
+        let Some(refresh_ref) = &self.oauth_refresh_token_ref else {
+            return Ok(None);
+        };
+        let client_id_ref = self.oauth_client_id_ref.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "account `{}` sets oauth_refresh_token_ref without oauth_client_id_ref",
+                self.id
+            )
+        })?;
+        let client_id = resolve_secret_ref_with_fnox_config(client_id_ref, fnox_config_path)?;
+        let client_secret = match self.oauth_client_secret_ref.as_deref() {
+            Some(secret_ref) => Some(resolve_secret_ref_with_fnox_config(
+                secret_ref,
+                fnox_config_path,
+            )?),
+            None => None,
+        };
+        let refresh_token = resolve_secret_ref_with_fnox_config(refresh_ref, fnox_config_path)?;
+        Ok(Some(ResolvedOAuthCreds {
+            client_id,
+            client_secret,
+            refresh_token,
+        }))
     }
 
     pub fn resolve_secret(&self) -> Result<SecretString> {
@@ -1021,6 +1185,9 @@ WARDBOX_CALDAV_PASSWORD = {{ description = "CalDAV app password (optional; falls
 WARDBOX_GOOGLE_CLIENT_ID = {{ description = "Personal BYO GCP OAuth2 Desktop Client ID", if_missing = "warn" }}
 WARDBOX_GOOGLE_CLIENT_SECRET = {{ description = "Personal BYO GCP OAuth2 Desktop Client Secret", if_missing = "warn" }}
 WARDBOX_GOOGLE_REFRESH_TOKEN = {{ description = "Personal BYO GCP OAuth2 refresh token (In Production)", if_missing = "warn" }}
+WARDBOX_MICROSOFT_CLIENT_ID = {{ description = "Personal BYO Microsoft Entra ID Application (client) ID", if_missing = "warn" }}
+WARDBOX_MICROSOFT_CLIENT_SECRET = {{ description = "Optional Microsoft Entra client secret (omit for public Desktop PKCE)", if_missing = "warn" }}
+WARDBOX_MICROSOFT_REFRESH_TOKEN = {{ description = "Personal BYO Microsoft Entra OAuth2 refresh token", if_missing = "warn" }}
 WARDBOX_TURSO_AUTH_TOKEN = {{ description = "Optional Turso Cloud remote sync auth token", if_missing = "warn" }}
 WARDBOX_TURSO_ENCRYPTION_KEY = {{ description = "Optional Turso Cloud remote encryption key (base64)", if_missing = "warn" }}
 "#
@@ -1076,6 +1243,149 @@ pub fn should_bypass_proxy(host: &str) -> bool {
     h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" || h.ends_with(".localhost")
 }
 
+/// Returns `true` when `host` is a loopback IP (`127.0.0.0/8`, `::1`) or loopback hostname
+/// (`localhost`, `*.localhost`, with or without trailing dot or IPv6 brackets).
+pub fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let lower = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    match unbracketed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => should_bypass_proxy(&lower),
+    }
+}
+
+/// Normalizes `webcal://` -> `https://` and enforces SSRF/scheme hygiene for calendar feed,
+/// CalDAV, and Graph endpoints:
+/// - `https://`: allowed for non-empty hosts, rejecting link-local / ULA / cloud metadata /
+///   unspecified / IPv4-mapped loopback IPs and hostnames (`169.254.0.0/16`, `fe80::/10`,
+///   `fc00::/7` incl. AWS IPv6 IMDS `fd00:ec2::254`, `[::ffff:127.0.0.0/8]`, `0.0.0.0`, `::`,
+///   `100.100.100.200`, `metadata.google.internal`, `metadata.goog`).
+/// - `http://`: allowed ONLY for loopback hosts (`127.0.0.1`, `localhost`, `::1`, `[::1]`,
+///   `*.localhost`) for local testing and bridges.
+/// - All other schemes (`file://`, `ftp://`, `gopher://`, `data:`, etc.) and control chars are rejected.
+pub fn normalize_and_validate_calendar_url(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        bail!("calendar URL cannot be empty");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("calendar URL contains forbidden control characters");
+    }
+
+    let normalized = if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("webcal://") {
+        format!("https://{}", &trimmed[9..])
+    } else {
+        trimmed.to_string()
+    };
+
+    let parsed = reqwest::Url::parse(&normalized)
+        .with_context(|| format!("invalid calendar URL `{trimmed}`"))?;
+    let host_raw = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("calendar URL `{trimmed}` is missing host"))?;
+    let host_unbracketed = host_raw.trim_start_matches('[').trim_end_matches(']');
+    let host_lower = host_unbracketed.trim_end_matches('.').to_ascii_lowercase();
+
+    let is_ip = host_unbracketed.parse::<IpAddr>().ok();
+    let is_loopback = is_loopback_host(host_raw);
+
+    let is_blocked_metadata_or_unspecified = match is_ip {
+        Some(IpAddr::V4(v4)) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.octets() == [100, 100, 100, 200]
+        }
+        Some(IpAddr::V6(v6)) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_unique_local = (segs[0] & 0xfe00) == 0xfc00;
+            let mapped_blocked = v6
+                .to_ipv4_mapped()
+                .or_else(|| v6.to_ipv4())
+                .is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.octets() == [100, 100, 100, 200]
+                });
+            v6.is_unspecified() || is_link_local || is_unique_local || mapped_blocked
+        }
+        None => {
+            host_lower.is_empty()
+                || host_lower == "metadata.google.internal"
+                || host_lower == "metadata.goog"
+                || host_lower.ends_with(".metadata.google.internal")
+                || host_lower == "169.254.169.254"
+                || host_lower == "100.100.100.200"
+                || host_lower == "0.0.0.0"
+        }
+    };
+
+    match parsed.scheme() {
+        "https" => {
+            if is_blocked_metadata_or_unspecified {
+                bail!(
+                    "calendar URL `{trimmed}` targets a blocked metadata, link-local, or unspecified host"
+                );
+            }
+        }
+        "http" => {
+            if !is_loopback {
+                bail!(
+                    "calendar URL `{trimmed}` uses cleartext http:// for non-loopback host `{host_raw}` (use https:// or loopback)"
+                );
+            }
+        }
+        other => {
+            bail!(
+                "unsupported calendar URL scheme `{other}` in `{trimmed}` (allowed: https://, webcal://, or loopback http://)"
+            );
+        }
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Validates a calendar feed or Graph endpoint URL against SSRF and scheme rules.
+pub fn validate_calendar_feed_url(url: &str) -> Result<()> {
+    normalize_and_validate_calendar_url(url).map(|_| ())
+}
+
+/// Validates an Azure / Microsoft Entra ID tenant slug (`common`, `consumers`, `organizations`,
+/// domain, or tenant UUID): non-empty, ASCII alphanumeric + `-` + `.` only.
+pub fn validate_microsoft_tenant(tenant: &str) -> Result<String> {
+    let trimmed = tenant.trim();
+    if trimmed.is_empty() {
+        bail!("microsoft_tenant cannot be empty");
+    }
+    if trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+    {
+        bail!(
+            "invalid microsoft_tenant `{trimmed}` (allowed: ASCII letters, digits, `-`, `.`; e.g. `common`, `consumers`, `organizations`, domain, or UUID)"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn microsoft_oauth_authorize_url(tenant: &str) -> Result<String> {
+    let validated = validate_microsoft_tenant(tenant)?;
+    Ok(format!(
+        "https://login.microsoftonline.com/{validated}/oauth2/v2.0/authorize"
+    ))
+}
+
+pub fn microsoft_oauth_token_url(tenant: &str) -> Result<String> {
+    let validated = validate_microsoft_tenant(tenant)?;
+    Ok(format!(
+        "https://login.microsoftonline.com/{validated}/oauth2/v2.0/token"
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WardboxConfig {
     #[serde(default = "default_ring")]
@@ -1084,6 +1394,8 @@ pub struct WardboxConfig {
     pub data_dir: Option<PathBuf>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
+    #[serde(default)]
+    pub trusted_recipients: Vec<String>,
 }
 
 fn default_ring() -> CapabilityRing {
@@ -1096,6 +1408,7 @@ impl Default for WardboxConfig {
             default_ring: CapabilityRing::Read,
             data_dir: None,
             accounts: Vec::new(),
+            trusted_recipients: Vec::new(),
         }
     }
 }
@@ -1105,7 +1418,22 @@ impl WardboxConfig {
         for account in &self.accounts {
             account.validate()?;
         }
+        for entry in &self.trusted_recipients {
+            crate::policy::validate_trusted_recipient_entry(entry)?;
+        }
         Ok(())
+    }
+
+    pub fn normalized_trusted_recipients(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.trusted_recipients {
+            if let Ok(norm) = crate::policy::validate_trusted_recipient_entry(entry)
+                && !out.contains(&norm)
+            {
+                out.push(norm);
+            }
+        }
+        out
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self> {
@@ -1195,6 +1523,48 @@ Follow these 6 steps (same proven BYO-GCP workflow as gogcli):
     .to_string()
 }
 
+/// Prints the BYO Microsoft Entra ID (Azure AD) OAuth2 PKCE setup guide.
+/// Avoids bundled shared Microsoft OAuth Client IDs and shared tenant quotas.
+pub fn byo_microsoft_oauth_guide() -> String {
+    r#"wardbox — BYO Microsoft Entra ID OAuth2 Setup (Zero Shared Client ID / Public PKCE)
+===================================================================================
+
+wardbox NEVER bundles a shared Microsoft / Azure OAuth Client ID. Register your own
+personal Entra ID application so tokens, consent, and Microsoft Graph limits stay 100%
+under your control.
+
+Follow these 6 steps:
+
+  1. Open Microsoft Entra Admin Center (https://entra.microsoft.com) -> App registrations -> New registration.
+  2. Configure registration:
+       - Name: `wardbox-personal`
+       - Supported account types:
+           - Personal + Work/School -> use `--tenant common` (default)
+           - Personal Outlook.com/Hotmail only -> use `--tenant consumers`
+           - Single Microsoft 365 organization -> use `--tenant <your-tenant-id>`
+       - Redirect URI: Platform **Mobile and desktop applications** -> `http://127.0.0.1`
+  3. Authentication -> Advanced settings:
+       - Enable "Allow public client flows" = **Yes** (no Client Secret required for PKCE).
+  4. API permissions -> Add a permission -> Microsoft Graph -> Delegated permissions:
+       - `Calendars.ReadWrite` (or `Calendars.Read` for read-only)
+       - `offline_access` (required for refresh tokens)
+  5. Store your Application (client) ID in `fnox` via stdin and run the loopback flow:
+       printf '%s' "$CLIENT_ID" | fnox set WARDBOX_MICROSOFT_CLIENT_ID
+       wardbox auth microsoft --client-id-ref fnox:WARDBOX_MICROSOFT_CLIENT_ID \
+         --tenant common --save-to-fnox WARDBOX_MICROSOFT_REFRESH_TOKEN
+  6. Configure `~/.config/wardbox/config.toml` using secret references (never raw tokens):
+       [[accounts]]
+       id = "outlook-main"
+       email = "you@outlook.com"
+       provider = "outlook"
+       microsoft_tenant = "common"
+       oauth_client_id_ref = "fnox:WARDBOX_MICROSOFT_CLIENT_ID"
+       oauth_refresh_token_ref = "fnox:WARDBOX_MICROSOFT_REFRESH_TOKEN"
+       # proxy_url = "socks5h://127.0.0.1:7890"  # Loopback 127.0.0.1 OAuth is never proxied
+"#
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,6 +1628,7 @@ mod tests {
                 caldav_secret_ref: Some("keyring:wardbox/fastmail".into()),
                 ..AccountConfig::default()
             }],
+            trusted_recipients: Vec::new(),
         };
         cfg.save_to_path(&path).unwrap();
         let loaded = WardboxConfig::load_from_path(&path).unwrap();
@@ -1340,5 +1711,244 @@ mod tests {
         assert!(guide.contains("In Production"));
         assert!(guide.contains("invalid_grant"));
         assert!(guide.contains("CASA Tier 2"));
+    }
+
+    #[test]
+    fn calendar_feed_url_ssrf_and_scheme_hygiene() {
+        assert_eq!(
+            normalize_and_validate_calendar_url(
+                "https://calendar.proton.me/api/calendar/v1/url/token/calendar.ics"
+            )
+            .unwrap(),
+            "https://calendar.proton.me/api/calendar/v1/url/token/calendar.ics"
+        );
+        assert_eq!(
+            normalize_and_validate_calendar_url("webcal://example.com/cal.ics").unwrap(),
+            "https://example.com/cal.ics"
+        );
+        assert_eq!(
+            normalize_and_validate_calendar_url("WEBCAL://example.com/team.ics").unwrap(),
+            "https://example.com/team.ics"
+        );
+        assert!(validate_calendar_feed_url("http://127.0.0.1:8080/feed.ics").is_ok());
+        assert!(validate_calendar_feed_url("http://localhost/feed.ics").is_ok());
+        assert!(validate_calendar_feed_url("http://[::1]:8080/feed.ics").is_ok());
+        assert!(validate_calendar_feed_url("http://bridge.localhost:9000/cal.ics").is_ok());
+        assert!(validate_calendar_feed_url("https://127.0.0.1:8443/feed.ics").is_ok());
+        assert!(validate_calendar_feed_url("https://[::1]:8443/feed.ics").is_ok());
+
+        for bad in [
+            "",
+            "http://example.com/cal.ics",
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/x",
+            "https://[fe80::1]/cal.ics",
+            "https://[fd00:ec2::254]/latest/meta-data",
+            "https://[fc00::1]/cal.ics",
+            "https://[fd12:3456:789a::1]/cal.ics",
+            "https://[::ffff:169.254.169.254]/cal.ics",
+            "https://[::ffff:127.0.0.1]/cal.ics",
+            "https://[::ffff:127.0.0.2]:8443/cal.ics",
+            "http://[::ffff:127.0.0.1]/cal.ics",
+            "https://[::127.0.0.1]/cal.ics",
+            "https://100.100.100.200/latest/meta-data",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/computeMetadata/v1/",
+            "https://0.0.0.0/x",
+            "https://[::]/x",
+            "file:///etc/passwd",
+            "ftp://example.com/a.ics",
+            "gopher://127.0.0.1:70/",
+            "javascript:alert(1)",
+            "https://example.com/cal.ics\r\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_calendar_feed_url(bad).is_err(),
+                "expected calendar URL `{bad}` to be rejected"
+            );
+        }
+
+        // caldav_url must also enforce SSRF and TLS-only validation in AccountConfig::validate()
+        for bad_caldav in [
+            "http://example.com/dav/",
+            "http://169.254.169.254/latest/meta-data",
+            "https://[fd00:ec2::254]/dav/",
+            "https://[::ffff:127.0.0.1]/dav/",
+            "file:///etc/passwd",
+        ] {
+            let acct = AccountConfig {
+                id: "caldav-ssrf".into(),
+                email: "alice@example.com".into(),
+                caldav_url: Some(bad_caldav.into()),
+                ..AccountConfig::default()
+            };
+            assert!(
+                acct.validate().is_err(),
+                "expected caldav_url `{bad_caldav}` to be rejected"
+            );
+        }
+        let ok_caldav = AccountConfig {
+            id: "caldav-ok".into(),
+            email: "alice@example.com".into(),
+            caldav_url: Some("https://caldav.icloud.com/".into()),
+            ..AccountConfig::default()
+        };
+        assert!(ok_caldav.validate().is_ok());
+        let ok_loopback_caldav = AccountConfig {
+            id: "caldav-loopback".into(),
+            email: "alice@example.com".into(),
+            caldav_url: Some("http://127.0.0.1:8080/dav/".into()),
+            ..AccountConfig::default()
+        };
+        assert!(ok_loopback_caldav.validate().is_ok());
+    }
+
+    #[test]
+    fn microsoft_tenant_validation_and_urls() {
+        assert_eq!(validate_microsoft_tenant("common").unwrap(), "common");
+        assert_eq!(validate_microsoft_tenant("consumers").unwrap(), "consumers");
+        assert_eq!(
+            validate_microsoft_tenant("organizations").unwrap(),
+            "organizations"
+        );
+        assert_eq!(
+            validate_microsoft_tenant("12345678-1234-1234-1234-1234567890ab").unwrap(),
+            "12345678-1234-1234-1234-1234567890ab"
+        );
+        assert_eq!(
+            validate_microsoft_tenant("contoso.onmicrosoft.com").unwrap(),
+            "contoso.onmicrosoft.com"
+        );
+        assert_eq!(
+            microsoft_oauth_authorize_url("consumers").unwrap(),
+            "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
+        );
+        assert_eq!(
+            microsoft_oauth_token_url("common").unwrap(),
+            "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "../evil",
+            "common/../../x",
+            "common?foo=bar",
+            "common#frag",
+            ".leading",
+            "trailing.",
+            "a..b",
+            "bad tenant",
+        ] {
+            assert!(
+                validate_microsoft_tenant(bad).is_err(),
+                "expected tenant `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn account_config_universal_calendar_fields_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut cfg = WardboxConfig {
+            default_ring: CapabilityRing::Read,
+            data_dir: None,
+            accounts: vec![AccountConfig {
+                id: "universal".into(),
+                email: "alice@outlook.com".into(),
+                provider: "outlook".into(),
+                ics_urls: vec![
+                    "https://calendar.proton.me/api/calendar/v1/url/tok/calendar.ics".into(),
+                    "webcal://example.com/team.ics".into(),
+                ],
+                oauth_access_token_ref: Some("env:WARDBOX_MS_ACCESS_TOKEN".into()),
+                microsoft_graph_url: Some(
+                    "https://graph.microsoft.com/v1.0/me/calendarView".into(),
+                ),
+                microsoft_tenant: Some("consumers".into()),
+                apple_calendar: true,
+                ..AccountConfig::default()
+            }],
+            trusted_recipients: Vec::new(),
+        };
+        cfg.save_to_path(&path).unwrap();
+        let loaded = WardboxConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(
+            loaded.accounts[0].resolved_oauth_token_url().unwrap(),
+            "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+        );
+
+        // Plaintext oauth_access_token_ref must fail validation.
+        cfg.accounts[0].oauth_access_token_ref = Some("raw-bearer-token".into());
+        assert!(cfg.validate().is_err());
+        cfg.accounts[0].oauth_access_token_ref = Some("env:WARDBOX_MS_ACCESS_TOKEN".into());
+
+        // SSRF ics_urls and microsoft_graph_url must fail validation.
+        cfg.accounts[0].ics_urls = vec!["http://169.254.169.254/latest/meta-data".into()];
+        assert!(cfg.validate().is_err());
+        cfg.accounts[0].ics_urls.clear();
+
+        cfg.accounts[0].microsoft_graph_url = Some("file:///etc/passwd".into());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn microsoft_oauth_guide_and_fnox_template() {
+        let guide = byo_microsoft_oauth_guide();
+        assert!(guide.contains("NEVER bundles a shared Microsoft"));
+        assert!(guide.contains("Entra"));
+        assert!(guide.contains("Calendars.ReadWrite"));
+        assert!(guide.contains("offline_access"));
+        assert!(guide.contains("http://127.0.0.1"));
+
+        let tpl = generate_fnox_toml_template("keychain");
+        assert!(tpl.contains("WARDBOX_MICROSOFT_CLIENT_ID"));
+        assert!(tpl.contains("WARDBOX_MICROSOFT_CLIENT_SECRET"));
+        assert!(tpl.contains("WARDBOX_MICROSOFT_REFRESH_TOKEN"));
+    }
+
+    #[test]
+    fn config_roundtrips_trusted_recipients_and_defaults_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        // Legacy TOML without `trusted_recipients` defaults to empty vec.
+        fs::write(&path, "default_ring = \"read\"\n").unwrap();
+        let legacy = WardboxConfig::load_from_path(&path).unwrap();
+        assert!(legacy.trusted_recipients.is_empty());
+
+        // Valid entries round-trip and normalize cleanly.
+        let cfg = WardboxConfig {
+            default_ring: CapabilityRing::Read,
+            data_dir: None,
+            accounts: Vec::new(),
+            trusted_recipients: vec![
+                "Bob@Partner.DEV".into(),
+                "@Company.COM".into(),
+                "bob@partner.dev".into(),
+            ],
+        };
+        cfg.save_to_path(&path).unwrap();
+        let loaded = WardboxConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded, cfg);
+        assert_eq!(
+            loaded.normalized_trusted_recipients(),
+            vec!["bob@partner.dev".to_string(), "@company.com".to_string()]
+        );
+
+        // Malformed entries fail validation and load_from_path.
+        for bad in ["*@company.com", "@", "bob@partner.dev, evil@x.io"] {
+            fs::write(
+                &path,
+                format!("default_ring = \"read\"\ntrusted_recipients = [\"{bad}\"]\n"),
+            )
+            .unwrap();
+            assert!(
+                WardboxConfig::load_from_path(&path).is_err(),
+                "expected malformed trusted_recipients entry `{bad}` to fail"
+            );
+        }
     }
 }

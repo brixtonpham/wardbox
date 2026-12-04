@@ -111,6 +111,10 @@ wardbox integrate codex          --ring draft --with-fnox --write
 wardbox integrate cursor         --ring read  --with-fnox --write
 wardbox integrate opencode       --ring read  --with-fnox --write
 wardbox integrate openclaw       --ring read  --with-fnox --write
+
+# Safe autonomous ("YOLO") setup: prints launch command (e.g. `claude --dangerously-skip-permissions`,
+# `codex --yolo`, `agy --dangerously-skip-permissions`) with Rust-enforced 4-ring guardrails
+wardbox integrate claude-code    --ring draft --with-fnox --yolo-safe --write
 ```
 
 **ChatGPT & Claude.ai Remote Connectors (built-in OAuth 2.1):**
@@ -140,15 +144,20 @@ wardbox auth google \
   --client-secret-ref fnox:WARDBOX_GOOGLE_CLIENT_SECRET \
   --save-to-fnox WARDBOX_GOOGLE_REFRESH_TOKEN
 
-# 3. Sync real mail & calendars (IMAP TLS / JMAP / CalDAV) into local Turso DB
+#    Or wire Outlook / Microsoft 365 Graph with BYO Entra OAuth2 loopback (zero bundled Client ID)
+wardbox auth microsoft --setup
+
+# 3. Sync real mail & universal calendars (IMAP TLS / JMAP / CalDAV / M365 Graph / .ics feeds / macOS Apple Calendar)
 wardbox sync --folder INBOX --limit 50
+#    Or sync macOS Apple Calendar.app standalone (zero config.toml required):
+wardbox sync --apple-calendar
 
 # 4. Approve and dispatch an agent-queued reply (pure-Rust SMTP TLS / JMAP)
 wardbox outbox list
 wardbox outbox approve <id> --digest <sha256> --dispatch
 ```
 
-Supports **30+ provider presets** out of the box: Fastmail (JMAP + CalDAV), Stalwart, Gmail (BYO OAuth2), Apple iCloud, Outlook/M365, Proton Mail Bridge (`127.0.0.1`), 163 / QQ / WeCom / Feishu / DingTalk (`wardbox providers` lists all quirks). Optional encrypted Turso Cloud sync is available via `--turso-url` (`WARDBOX_TURSO_URL`) + `--turso-auth-token` + `--turso-encryption-key`.
+Supports **30+ provider presets** and **Universal Calendars** out of the box: Fastmail (JMAP + CalDAV), Stalwart, Gmail & Google Calendar (BYO OAuth2 IMAP/CalDAV), Outlook/M365 (BYO Entra OAuth2 Graph), read-only `.ics` / `webcal://` subscriptions (Proton Calendar, Notion Calendar, Calendly), local macOS Apple Calendar (`--apple-calendar`), Apple iCloud, Proton Mail Bridge (`127.0.0.1`), and 163 / QQ / WeCom / Feishu / DingTalk (`wardbox auth presets` lists all quirks). Optional encrypted Turso Cloud sync is available via `--turso-url` (`WARDBOX_TURSO_URL`) + `--turso-auth-token` + `--turso-encryption-key`.
 
 ---
 
@@ -179,6 +188,8 @@ flowchart LR
 | **3. `draft`** | `--ring draft` | Stage email drafts & tentative holds (`mail_calendar_schedule_assist`) | Rejects external `ATTENDEE` invites so holds cannot silently email guests |
 | **4. `dispatch`** | `--ring dispatch` | Queue outbound send / reply / RSVP intents into `pending_actions` | Sealed with canonical SHA-256 digest + unknown-recipient, `Bcc`, and secret-leak warnings; approval happens only out-of-band |
 
+> **Safe autonomous / skip-permissions mode (`--yolo-safe` & `--auto-approve-trusted`):** Running coding agents with `--dangerously-skip-permissions` or `--yolo` stays bounded by wardbox's Rust 4-ring engine outside the LLM (`wardbox integrate <target> --yolo-safe` never silently escalates rings or enables auto-approval). For unattended low-risk notifications, explicit opt-in `--auto-approve-trusted` (on `wardbox mcp` or `wardbox outbox approve`) auto-approves **only** when every `To`/`Cc` recipient matches `trusted_recipients` in `config.toml` (exact email or anchored `@domain.tld`), `Bcc` is empty, calendar attendee mutations are absent, and secret-leak + query-URL scans are clean — still recording SHA-256 digests and `audit_log` provenance (`approved_by = "policy:trusted-allowlist"`).
+
 ---
 
 ## Comparison
@@ -189,7 +200,8 @@ flowchart LR
 | **Local search cost & speed** | **`$0 / 1k`** (`0.14–0.46 ms`, Turso FTS) | `$5 / 1k` (30-day memory cap) | Hit by Feb 1, 2027 REST cutoff | Remote IMAP / local |
 | **Prompt-injection firewall** | **Pre-LLM** (DOM/CSS, Unicode, EchoLeak, `.ics`) | None | None | None |
 | **HITL outbox & undo** | **SHA-256 outbox + `undo_journal` + 0 `EXPUNGE`** | Partner-gated writes | Coarse scopes | `ATTENDEE` gate only |
-| **Mail + Calendar unified** | **Single Rust binary** + `schedule_assist` | Separate servers | Separate APIs | Split binaries |
+| **Safe autonomous (`--yolo-safe`)** | **`--yolo-safe` + opt-in `trusted_recipients`** (0 `EXPUNGE`, fail-closed) | None | Unbounded scopes | Manual scripts |
+| **Mail + Calendar unified** | **Single Rust binary** (IMAP/JMAP + Google CalDAV, M365 Graph, `.ics` feeds, macOS Apple Calendar) + `schedule_assist` | Separate servers | Separate APIs | Split binaries |
 | **Secret vault & proxies** | **`fnox` + `env`/`keyring`/`file` + per-account `socks5h://`** | Google-only | Google-only | Proxy support |
 | **License** | **MIT OR Apache-2.0 (Zero CLA)** | Proprietary SaaS | Apache-2.0 / MIT | Apache-2.0 |
 
@@ -213,13 +225,14 @@ flowchart LR
 |---|---|
 | `wardbox demo` | Run zero-credential security, FTS latency, and scheduling sandbox |
 | `wardbox ui [--sample] [--port 7422]` | Open zero-JS localhost Astryx studio (`127.0.0.1` + random bearer token) |
-| `wardbox integrate <target> [--with-fnox] [--write]` | Generate or safely merge MCP config for 10 AI clients |
-| `wardbox mcp [--ring read] [--http 127.0.0.1:8787] [--public-url URL]` | Run compact MCP server (`stdio` or Streamable HTTP + OAuth 2.1) |
+| `wardbox integrate <target> [--with-fnox] [--yolo-safe] [--write]` | Generate or safely merge MCP config (and autonomous launch notes) for 10 AI clients |
+| `wardbox mcp [--ring read] [--auto-approve-trusted] [--http 127.0.0.1:8787] [--public-url URL]` | Run compact MCP server (`stdio` or Streamable HTTP + OAuth 2.1) |
 | `wardbox auth fnox-init [--provider keychain]` | Scaffold commit-safe `fnox.toml` for account & Turso secrets |
 | `wardbox auth google [--setup \| --save-to-fnox KEY]` | BYO Google Cloud OAuth2 PKCE loopback flow (`$0/yr`, zero CASA) |
-| `wardbox sync [--account ID] [--folder INBOX] [--limit 50]` | Sync real IMAP TLS / JMAP / CalDAV accounts into local Turso DB |
+| `wardbox auth microsoft [--setup \| --save-to-fnox KEY]` | BYO Microsoft Entra OAuth2 PKCE loopback flow for Outlook/M365 (zero bundled Client ID) |
+| `wardbox sync [--account ID] [--folder INBOX] [--limit 50] [--apple-calendar]` | Sync IMAP TLS / JMAP / CalDAV / M365 Graph / `.ics` feeds / macOS Apple Calendar into Turso DB |
 | `wardbox search <query> [--json]` | Sub-millisecond offline EN / VI / CJK Turso FTS BM25 search |
-| `wardbox outbox approve <id> [--digest SHA256] [--dispatch]` | Verify SHA-256 digest and optionally transmit via SMTP TLS / JMAP |
+| `wardbox outbox approve [id] [--digest SHA256] [--auto-approve-trusted] [--dispatch]` | Verify SHA-256 digest (or run trusted-allowlist policy) and optionally transmit via SMTP TLS / JMAP |
 | `wardbox undo <tx_id>` | Roll back any Ring 2 tag or archive action |
 | `wardbox import <path>` | Import local `.eml`, Maildir, or `.ics` files offline |
 

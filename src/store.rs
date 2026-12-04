@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use crate::calendar::CalendarEvent;
 use crate::policy::{
-    CapabilityRing, OutboxPayload, RiskWarning, evaluate_outbox_risks, normalize_email_addr,
+    CapabilityRing, OutboxPayload, RiskWarning, TRUSTED_AUTO_APPROVE_ACTOR,
+    TrustedAutoApproveDecision, evaluate_outbox_risks, evaluate_outbox_risks_with_trusted,
+    evaluate_trusted_auto_approve, normalize_email_addr,
 };
 use crate::sanitize::{SanitizationAlert, build_safe_preview_html, html_escape};
 
@@ -83,6 +85,22 @@ pub struct PendingAction {
     pub created_at: String,
     pub decided_at: Option<String>,
     pub decision_note: Option<String>,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutboxEnqueuePolicy<'a> {
+    pub auto_approve_trusted: bool,
+    pub trusted_recipients: &'a [String],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueOutboxOutcome {
+    pub action: PendingAction,
+    pub auto_approved: bool,
+    pub approval_policy: Option<String>,
+    pub decision: Option<TrustedAutoApproveDecision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,7 +356,8 @@ impl Store {
                     safe_preview_html TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     decided_at TEXT,
-                    decision_note TEXT
+                    decision_note TEXT,
+                    approved_by TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS undo_journal (
@@ -364,6 +383,29 @@ impl Store {
             )
             .await
             .context("failed to initialize Turso database schema")?;
+
+        let mut pragma_rows = self
+            .conn
+            .query("PRAGMA table_info(pending_actions)", ())
+            .await
+            .context("failed to inspect pending_actions columns")?;
+        let mut has_approved_by = false;
+        while let Some(row) = pragma_rows.next().await? {
+            let col_name: String = row.get(1)?;
+            if col_name == "approved_by" {
+                has_approved_by = true;
+                break;
+            }
+        }
+        if !has_approved_by {
+            self.conn
+                .execute(
+                    "ALTER TABLE pending_actions ADD COLUMN approved_by TEXT",
+                    (),
+                )
+                .await
+                .context("failed to migrate pending_actions to add approved_by column")?;
+        }
         Ok(())
     }
 
@@ -1048,8 +1090,27 @@ impl Store {
         payload: &OutboxPayload,
         actor: &str,
     ) -> Result<PendingAction> {
+        let outcome = self
+            .enqueue_outbox_action_with_policy(payload, actor, OutboxEnqueuePolicy::default())
+            .await?;
+        Ok(outcome.action)
+    }
+
+    /// Stages an immutable SHA-256-hashed outbound action into `pending_actions`,
+    /// optionally evaluating the fail-closed `trusted_recipients` auto-approve policy
+    /// when `policy.auto_approve_trusted` is explicitly enabled.
+    pub async fn enqueue_outbox_action_with_policy(
+        &self,
+        payload: &OutboxPayload,
+        actor: &str,
+        policy: OutboxEnqueuePolicy<'_>,
+    ) -> Result<EnqueueOutboxOutcome> {
         let known = self.known_contacts().await?;
-        let warnings = evaluate_outbox_risks(payload, &known);
+        let warnings = if policy.auto_approve_trusted && !policy.trusted_recipients.is_empty() {
+            evaluate_outbox_risks_with_trusted(payload, &known, policy.trusted_recipients)
+        } else {
+            evaluate_outbox_risks(payload, &known)
+        };
         let digest = payload.canonical_sha256();
         let id = format!("out-{}", &Uuid::new_v4().to_string()[..8]);
         let now = Utc::now().to_rfc3339();
@@ -1071,13 +1132,14 @@ impl Store {
             created_at: now.clone(),
             decided_at: None,
             decision_note: None,
+            approved_by: None,
         };
 
         self.conn
             .execute(
                 "INSERT INTO pending_actions
-                 (id, status, kind, sha256_digest, payload_json, warnings_json, safe_preview_html, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (id, status, kind, sha256_digest, payload_json, warnings_json, safe_preview_html, created_at, approved_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
                 params![
                     action.id.clone(),
                     action.status.clone(),
@@ -1099,7 +1161,7 @@ impl Store {
                     actor,
                     CapabilityRing::Dispatch.as_str(),
                     "outbox_enqueue_send",
-                    id,
+                    id.clone(),
                     serde_json::json!({
                         "sha256": digest,
                         "warning_count": warnings.len(),
@@ -1109,7 +1171,199 @@ impl Store {
                 ],
             )
             .await?;
-        Ok(action)
+
+        if !policy.auto_approve_trusted {
+            return Ok(EnqueueOutboxOutcome {
+                action,
+                auto_approved: false,
+                approval_policy: None,
+                decision: None,
+            });
+        }
+
+        let decision = evaluate_trusted_auto_approve(payload, &warnings, policy.trusted_recipients);
+        match &decision {
+            TrustedAutoApproveDecision::Approved {
+                policy: policy_name,
+                approved_by,
+                matched_recipients,
+            } => {
+                let recomputed = payload.canonical_sha256();
+                if recomputed != digest {
+                    bail!(
+                        "integrity check failed for `{id}` during auto-approve: stored digest {digest} != recomputed {recomputed}"
+                    );
+                }
+                let decided_at = Utc::now().to_rfc3339();
+                let note = format!("auto-approved via {policy_name}");
+                self.conn
+                    .execute(
+                        "UPDATE pending_actions
+                         SET status = 'approved', decided_at = ?1, decision_note = ?2, approved_by = ?3
+                         WHERE id = ?4",
+                        params![decided_at.clone(), note, approved_by.clone(), id.clone()],
+                    )
+                    .await?;
+                self.conn
+                    .execute(
+                        "INSERT INTO audit_log (ts, actor, ring, action, target, detail_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            decided_at,
+                            approved_by.clone(),
+                            CapabilityRing::Dispatch.as_str(),
+                            "outbox_auto_approve",
+                            id.clone(),
+                            serde_json::json!({
+                                "sha256": digest,
+                                "approval_policy": policy_name,
+                                "approved_by": approved_by,
+                                "matched_recipients": matched_recipients
+                            })
+                            .to_string()
+                        ],
+                    )
+                    .await?;
+                let updated = self.get_outbox_item(&id).await?;
+                let policy_name_owned = policy_name.clone();
+                Ok(EnqueueOutboxOutcome {
+                    action: updated,
+                    auto_approved: true,
+                    approval_policy: Some(policy_name_owned),
+                    decision: Some(decision),
+                })
+            }
+            TrustedAutoApproveDecision::Denied {
+                reasons,
+                blocking_codes,
+            } => {
+                let denied_at = Utc::now().to_rfc3339();
+                self.conn
+                    .execute(
+                        "INSERT INTO audit_log (ts, actor, ring, action, target, detail_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            denied_at,
+                            TRUSTED_AUTO_APPROVE_ACTOR,
+                            CapabilityRing::Dispatch.as_str(),
+                            "outbox_auto_approve_denied",
+                            id,
+                            serde_json::json!({
+                                "sha256": digest,
+                                "blocking_codes": blocking_codes,
+                                "reasons": reasons
+                            })
+                            .to_string()
+                        ],
+                    )
+                    .await?;
+                Ok(EnqueueOutboxOutcome {
+                    action,
+                    auto_approved: false,
+                    approval_policy: None,
+                    decision: Some(decision),
+                })
+            }
+        }
+    }
+
+    /// Evaluates a single pending outbox item against the fail-closed `trusted_recipients`
+    /// allowlist policy. Approves with `approved_by = "policy:trusted-allowlist"` only when
+    /// SHA-256 integrity passes and `evaluate_trusted_auto_approve` returns `Approved`.
+    pub async fn try_auto_approve_outbox_item(
+        &self,
+        id: &str,
+        trusted_recipients: &[String],
+    ) -> Result<(PendingAction, TrustedAutoApproveDecision)> {
+        let item = self.get_outbox_item(id).await?;
+        if item.status != "pending" {
+            bail!("outbox item `{id}` is already `{}`", item.status);
+        }
+        let recomputed = item.payload.canonical_sha256();
+        if recomputed != item.sha256_digest {
+            bail!(
+                "integrity check failed for `{id}`: stored digest {} != recomputed {}",
+                item.sha256_digest,
+                recomputed
+            );
+        }
+
+        let known = self.known_contacts().await?;
+        let warnings =
+            evaluate_outbox_risks_with_trusted(&item.payload, &known, trusted_recipients);
+        let decision = evaluate_trusted_auto_approve(&item.payload, &warnings, trusted_recipients);
+        let now = Utc::now().to_rfc3339();
+
+        match &decision {
+            TrustedAutoApproveDecision::Approved {
+                policy: policy_name,
+                approved_by,
+                matched_recipients,
+            } => {
+                let note = format!("auto-approved via {policy_name}");
+                self.conn
+                    .execute(
+                        "UPDATE pending_actions
+                         SET status = 'approved', warnings_json = ?1, decided_at = ?2, decision_note = ?3, approved_by = ?4
+                         WHERE id = ?5",
+                        params![
+                            serde_json::to_string(&warnings)?,
+                            now.clone(),
+                            note,
+                            approved_by.clone(),
+                            id
+                        ],
+                    )
+                    .await?;
+                self.conn
+                    .execute(
+                        "INSERT INTO audit_log (ts, actor, ring, action, target, detail_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            now,
+                            approved_by.clone(),
+                            CapabilityRing::Dispatch.as_str(),
+                            "outbox_auto_approve",
+                            id,
+                            serde_json::json!({
+                                "sha256": item.sha256_digest,
+                                "approval_policy": policy_name,
+                                "approved_by": approved_by,
+                                "matched_recipients": matched_recipients
+                            })
+                            .to_string()
+                        ],
+                    )
+                    .await?;
+                let updated = self.get_outbox_item(id).await?;
+                Ok((updated, decision))
+            }
+            TrustedAutoApproveDecision::Denied {
+                reasons,
+                blocking_codes,
+            } => {
+                self.conn
+                    .execute(
+                        "INSERT INTO audit_log (ts, actor, ring, action, target, detail_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            now,
+                            TRUSTED_AUTO_APPROVE_ACTOR,
+                            CapabilityRing::Dispatch.as_str(),
+                            "outbox_auto_approve_denied",
+                            id,
+                            serde_json::json!({
+                                "sha256": item.sha256_digest,
+                                "blocking_codes": blocking_codes,
+                                "reasons": reasons
+                            })
+                            .to_string()
+                        ],
+                    )
+                    .await?;
+                Ok((item, decision))
+            }
+        }
     }
 
     pub async fn list_outbox(&self, status_filter: Option<&str>) -> Result<Vec<PendingAction>> {
@@ -1117,7 +1371,7 @@ impl Store {
             self.conn
                 .query(
                     "SELECT id, status, kind, sha256_digest, payload_json, warnings_json,
-                            safe_preview_html, created_at, decided_at, decision_note
+                            safe_preview_html, created_at, decided_at, decision_note, approved_by
                      FROM pending_actions WHERE status = ?1 ORDER BY created_at DESC",
                     [status],
                 )
@@ -1126,7 +1380,7 @@ impl Store {
             self.conn
                 .query(
                     "SELECT id, status, kind, sha256_digest, payload_json, warnings_json,
-                            safe_preview_html, created_at, decided_at, decision_note
+                            safe_preview_html, created_at, decided_at, decision_note, approved_by
                      FROM pending_actions ORDER BY created_at DESC",
                     (),
                 )
@@ -1144,7 +1398,7 @@ impl Store {
             .conn
             .query(
                 "SELECT id, status, kind, sha256_digest, payload_json, warnings_json,
-                        safe_preview_html, created_at, decided_at, decision_note
+                        safe_preview_html, created_at, decided_at, decision_note, approved_by
                  FROM pending_actions WHERE id = ?1",
                 [id],
             )
@@ -1189,8 +1443,8 @@ impl Store {
         let note_owned = note.map(str::to_string);
         self.conn
             .execute(
-                "UPDATE pending_actions SET status = 'approved', decided_at = ?1, decision_note = ?2 WHERE id = ?3",
-                params![now.clone(), note_owned.clone(), id],
+                "UPDATE pending_actions SET status = 'approved', decided_at = ?1, decision_note = ?2, approved_by = ?3 WHERE id = ?4",
+                params![now.clone(), note_owned.clone(), actor, id],
             )
             .await?;
         self.conn
@@ -1507,6 +1761,7 @@ fn map_pending_action(row: &Row) -> Result<PendingAction> {
         created_at: row.get(7)?,
         decided_at: row.get(8)?,
         decision_note: row.get(9)?,
+        approved_by: row.get(10)?,
     })
 }
 
@@ -1745,5 +2000,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(approved.status, "approved");
+        assert_eq!(approved.approved_by.as_deref(), Some("human"));
+    }
+
+    #[tokio::test]
+    async fn outbox_approved_by_column_migrates_legacy_db_and_persists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy-wardbox.db");
+
+        let legacy_payload = OutboxPayload {
+            kind: OutboxActionKind::SendEmail,
+            account: "acct1".into(),
+            from: "alice@company.com".into(),
+            to: vec!["bob@partner.dev".into()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Legacy".into(),
+            body: "Legacy body".into(),
+            in_reply_to: None,
+            attachment_hashes: vec![],
+            calendar_attendees: vec![],
+        };
+        let legacy_digest = legacy_payload.canonical_sha256();
+
+        // Create a pre-migration pending_actions table without `approved_by`
+        {
+            let db = turso::Builder::new_local(db_path.to_str().unwrap())
+                .build()
+                .await
+                .unwrap();
+            let conn = db.connect().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE pending_actions (
+                    id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    sha256_digest TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    warnings_json TEXT NOT NULL,
+                    safe_preview_html TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT,
+                    decision_note TEXT
+                );",
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pending_actions
+                 (id, status, kind, sha256_digest, payload_json, warnings_json, safe_preview_html, created_at)
+                 VALUES (?1, 'pending', 'send_email', ?2, ?3, '[]', '<p>ok</p>', '2026-12-01T00:00:00Z')",
+                params![
+                    "out-legacy01",
+                    legacy_digest.clone(),
+                    serde_json::to_string(&legacy_payload).unwrap()
+                ],
+            )
+            .await
+            .unwrap();
+        }
+
+        // Open via Store::open — migration must add approved_by without losing the legacy row
+        let store = Store::open(&db_path).await.unwrap();
+        let legacy = store.get_outbox_item("out-legacy01").await.unwrap();
+        assert_eq!(legacy.status, "pending");
+        assert_eq!(legacy.approved_by, None);
+
+        let human_approved = store
+            .approve_outbox(
+                "out-legacy01",
+                Some(&legacy_digest),
+                Some("ok"),
+                "human-cli",
+            )
+            .await
+            .unwrap();
+        assert_eq!(human_approved.status, "approved");
+        assert_eq!(human_approved.approved_by.as_deref(), Some("human-cli"));
+
+        // Auto-approve path persists approved_by = "policy:trusted-allowlist"
+        let trusted = vec!["bob@partner.dev".to_string()];
+        let outcome = store
+            .enqueue_outbox_action_with_policy(
+                &legacy_payload,
+                "mcp",
+                OutboxEnqueuePolicy {
+                    auto_approve_trusted: true,
+                    trusted_recipients: &trusted,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(outcome.auto_approved);
+        assert_eq!(outcome.action.status, "approved");
+        assert_eq!(
+            outcome.action.approved_by.as_deref(),
+            Some(TRUSTED_AUTO_APPROVE_ACTOR)
+        );
+
+        // Reopen from disk to confirm persistence
+        drop(store);
+        let reopened = Store::open(&db_path).await.unwrap();
+        let persisted = reopened.get_outbox_item(&outcome.action.id).await.unwrap();
+        assert_eq!(
+            persisted.approved_by.as_deref(),
+            Some(TRUSTED_AUTO_APPROVE_ACTOR)
+        );
     }
 }

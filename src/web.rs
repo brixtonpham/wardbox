@@ -583,6 +583,17 @@ async fn render_outbox_view(
                     .as_deref()
                     .map(|ts| format!(r#"<span class="muted tab-num">{}</span>"#, html_escape(ts)))
                     .unwrap_or_default();
+                let approver = item
+                    .approved_by
+                    .as_deref()
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        format!(
+                            r#"<span class="muted">&middot; by {}</span>"#,
+                            html_escape(a)
+                        )
+                    })
+                    .unwrap_or_default();
                 let note = item
                     .decision_note
                     .as_deref()
@@ -590,7 +601,7 @@ async fn render_outbox_view(
                     .map(|n| format!(r#"<span class="muted">&middot; {}</span>"#, html_escape(n)))
                     .unwrap_or_default();
                 format!(
-                    r#"<div class="decision-foot">Status: <strong>{}</strong> {decided} {note}</div>"#,
+                    r#"<div class="decision-foot">Status: <strong>{}</strong> {approver} {decided} {note}</div>"#,
                     html_escape(&item.status)
                 )
             };

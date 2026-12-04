@@ -88,6 +88,12 @@ impl IntegrationTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IntegrateOptions {
+    pub with_fnox: bool,
+    pub yolo_safe: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct IntegrationSnippet {
     pub target: String,
@@ -97,6 +103,9 @@ pub struct IntegrationSnippet {
     pub supports_write: bool,
     pub ring: String,
     pub with_fnox: bool,
+    pub yolo_safe: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yolo_launch_command: Option<String>,
     pub content: String,
     pub notes: Vec<String>,
 }
@@ -107,7 +116,62 @@ pub struct IntegrationWriteResult {
     pub path: String,
     pub created: bool,
     pub with_fnox: bool,
+    pub yolo_safe: bool,
     pub ring: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yolo_launch_command: Option<String>,
+}
+
+pub fn yolo_launch_command(target: IntegrationTarget) -> Option<&'static str> {
+    match target {
+        IntegrationTarget::ClaudeCode => Some("claude --dangerously-skip-permissions"),
+        IntegrationTarget::Codex => Some("codex --yolo"),
+        IntegrationTarget::Agy => Some("agy --dangerously-skip-permissions"),
+        IntegrationTarget::GeminiCli => Some("gemini --yolo"),
+        IntegrationTarget::Opencode => Some("opencode run \"<task>\""),
+        IntegrationTarget::Openclaw => Some("openclaw"),
+        IntegrationTarget::Cursor => {
+            Some("cursor .  # enable Agent Auto-Run / YOLO Mode in Cursor Settings")
+        }
+        IntegrationTarget::ClaudeDesktop => {
+            Some("Claude Desktop (Always Allow for wardbox MCP tools)")
+        }
+        IntegrationTarget::Chatgpt | IntegrationTarget::Fnox | IntegrationTarget::All => None,
+    }
+}
+
+pub fn yolo_boundary_notes(target: IntegrationTarget, ring: CapabilityRing) -> Vec<String> {
+    let mut notes = vec![
+        "YOLO-safe 4-ring boundary (zero EXPUNGE / permanent delete): delete and expunge tools do not exist anywhere in MCP tools/list in any ring; organize mutations are reversible via undo_journal (`wardbox undo <tx_id>`).".to_string(),
+        "YOLO-safe 4-ring boundary (draft ATTENDEE send-gating): `calendar_tentative_hold` rejects external ATTENDEE entries so tentative holds cannot silently email external guests.".to_string(),
+        "YOLO-safe 4-ring boundary (dispatch SHA-256 HITL outbox): `outbox_enqueue_send` hashes every outbound payload with OutboxPayload::canonical_sha256(), scans for Bcc/secret/query-URL exfiltration, and requires out-of-band human approval (`wardbox outbox approve` / `wardbox outbox ui`); no `approve` tool exists in MCP.".to_string(),
+        format!(
+            "YOLO-safe never silently escalates: MCP stays pinned to `--ring {}` and NEVER automatically appends `--auto-approve-trusted`; trusted-allowlist auto-approval requires explicit `trusted_recipients` in config.toml plus explicit `--auto-approve-trusted`.",
+            ring.as_str()
+        ),
+    ];
+    match target {
+        IntegrationTarget::Opencode => {
+            notes.push(
+                "OpenCode YOLO note: `opencode.json` merges `mcp.wardbox` cleanly alongside your agent permission rules without clobbering sibling servers."
+                    .to_string(),
+            );
+        }
+        IntegrationTarget::Openclaw => {
+            notes.push(
+                "OpenClaw YOLO note: context compaction in long-lived loops cannot erode Rust-side 4-ring gates enforced outside the LLM."
+                    .to_string(),
+            );
+        }
+        IntegrationTarget::Fnox => {
+            notes.push(
+                "fnox YOLO note: pair `--with-fnox --yolo-safe` so autonomous coding agents run through `fnox exec --` and never read plaintext credentials."
+                    .to_string(),
+            );
+        }
+        _ => {}
+    }
+    notes
 }
 
 pub fn build_command_and_args(ring: CapabilityRing, with_fnox: bool) -> (String, Vec<String>) {
@@ -250,8 +314,31 @@ pub fn generate_snippet(
     ring: CapabilityRing,
     with_fnox: bool,
 ) -> IntegrationSnippet {
+    generate_snippet_with_options(
+        target,
+        ring,
+        IntegrateOptions {
+            with_fnox,
+            yolo_safe: false,
+        },
+    )
+}
+
+pub fn generate_snippet_with_options(
+    target: IntegrationTarget,
+    ring: CapabilityRing,
+    opts: IntegrateOptions,
+) -> IntegrationSnippet {
+    let with_fnox = opts.with_fnox;
+    let yolo_safe = opts.yolo_safe;
     let ring_str = ring.as_str().to_string();
-    match target {
+    let launch_cmd = if yolo_safe {
+        yolo_launch_command(target).map(str::to_string)
+    } else {
+        None
+    };
+
+    let mut snippet = match target {
         IntegrationTarget::ClaudeCode
         | IntegrationTarget::ClaudeDesktop
         | IntegrationTarget::GeminiCli
@@ -318,6 +405,8 @@ pub fn generate_snippet(
                 supports_write: true,
                 ring: ring_str,
                 with_fnox,
+                yolo_safe,
+                yolo_launch_command: launch_cmd,
                 content,
                 notes,
             }
@@ -342,6 +431,8 @@ pub fn generate_snippet(
                 supports_write: true,
                 ring: ring_str,
                 with_fnox,
+                yolo_safe,
+                yolo_launch_command: launch_cmd,
                 content,
                 notes,
             }
@@ -372,13 +463,15 @@ pub fn generate_snippet(
                 supports_write: true,
                 ring: ring_str,
                 with_fnox,
+                yolo_safe,
+                yolo_launch_command: launch_cmd,
                 content,
                 notes,
             }
         }
         IntegrationTarget::Chatgpt => {
             let launch_prefix = if with_fnox { "fnox exec -- " } else { "" };
-            let content = format!(
+            let mut content = format!(
                 "# 1. Start wardbox Streamable HTTP MCP with OAuth 2.1 discovery\n\
                  {launch_prefix}wardbox mcp --ring {ring_str} --http 127.0.0.1:8787 --public-url https://<your-tunnel>\n\n\
                  # 2. Expose 127.0.0.1:8787 over HTTPS via Cloudflare Tunnel or Tailscale Funnel\n\
@@ -391,6 +484,15 @@ pub fn generate_snippet(
                  #                and /.well-known/oauth-authorization-server, DCR /oauth/register, PKCE S256)\n\
                  #    Consent   : Paste the per-run local unlock token printed by `wardbox mcp` at startup."
             );
+            if yolo_safe {
+                content.push_str(
+                    "\n\n# 4. YOLO-safe boundary: remote MCP connectors stay pinned to `--ring ",
+                );
+                content.push_str(&ring_str);
+                content.push_str(
+                    "` with zero EXPUNGE, zero MCP approve tool, and out-of-band SHA-256 HITL approval (`wardbox outbox approve` / `wardbox outbox ui`).",
+                );
+            }
             IntegrationSnippet {
                 target: target.as_str().to_string(),
                 display_name: target.display_name().to_string(),
@@ -399,6 +501,8 @@ pub fn generate_snippet(
                 supports_write: false,
                 ring: ring_str,
                 with_fnox,
+                yolo_safe,
+                yolo_launch_command: launch_cmd,
                 content,
                 notes: vec![
                     "OAuth 2.1 consent page is zero-JS with strict CSP (`default-src 'none'; style-src 'unsafe-inline'`)."
@@ -411,6 +515,7 @@ pub fn generate_snippet(
             }
         }
         IntegrationTarget::Fnox => {
+            let yolo_flag = if yolo_safe { " --yolo-safe" } else { "" };
             let content = format!(
                 "# 1. Generate a commit-safe fnox.toml secret manifest\n\
                  wardbox auth fnox-init --provider keychain\n\n\
@@ -426,7 +531,7 @@ pub fn generate_snippet(
                  fnox exec -- wardbox sync\n\
                  fnox exec -- wardbox mcp --ring {ring_str}\n\n\
                  # 5. Generate any AI client config pre-wrapped in `fnox exec --`\n\
-                 wardbox integrate claude-code --ring {ring_str} --with-fnox --write"
+                 wardbox integrate claude-code --ring {ring_str} --with-fnox{yolo_flag} --write"
             );
             IntegrationSnippet {
                 target: target.as_str().to_string(),
@@ -436,6 +541,8 @@ pub fn generate_snippet(
                 supports_write: false,
                 ring: ring_str,
                 with_fnox: true,
+                yolo_safe,
+                yolo_launch_command: launch_cmd,
                 content,
                 notes: vec![
                     "Use `wardbox auth fnox-init` to write a starter `fnox.toml` for keychain, age, 1password, or bitwarden."
@@ -447,12 +554,21 @@ pub fn generate_snippet(
         }
         IntegrationTarget::All => {
             let mut lines = Vec::new();
-            lines.push(format!(
-                "wardbox Universal AI Client Integrations (ring={}, with_fnox={}):",
-                ring.as_str(),
-                with_fnox
-            ));
+            if yolo_safe {
+                lines.push(format!(
+                    "wardbox Universal AI Client Integrations (ring={}, with_fnox={}, yolo_safe=true):",
+                    ring.as_str(),
+                    with_fnox
+                ));
+            } else {
+                lines.push(format!(
+                    "wardbox Universal AI Client Integrations (ring={}, with_fnox={}):",
+                    ring.as_str(),
+                    with_fnox
+                ));
+            }
             lines.push(String::new());
+            let yolo_flag = if yolo_safe { " --yolo-safe" } else { "" };
             for t in IntegrationTarget::CONCRETE_TARGETS {
                 let path =
                     default_path_label(t).unwrap_or_else(|| "(interactive guide)".to_string());
@@ -462,14 +578,23 @@ pub fn generate_snippet(
                 } else {
                     ""
                 };
+                let launch_suffix = if yolo_safe {
+                    yolo_launch_command(t)
+                        .map(|cmd| format!("  | launch: {cmd}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 lines.push(format!(
-                    "- {:<15} {:<36} -> wardbox integrate {} --ring {}{}{}",
+                    "- {:<15} {:<36} -> wardbox integrate {} --ring {}{}{}{}{}",
                     t.as_str(),
                     path,
                     t.as_str(),
                     ring.as_str(),
                     fnox_flag,
-                    write_flag
+                    yolo_flag,
+                    write_flag,
+                    launch_suffix
                 ));
             }
             IntegrationSnippet {
@@ -480,6 +605,8 @@ pub fn generate_snippet(
                 supports_write: false,
                 ring: ring_str,
                 with_fnox,
+                yolo_safe,
+                yolo_launch_command: launch_cmd,
                 content: lines.join("\n"),
                 notes: vec![
                     "Run `wardbox integrate <target>` to print the config or guide, and add `--write` (with optional `--output <PATH>`) to safely merge into an existing JSON/TOML config."
@@ -487,7 +614,12 @@ pub fn generate_snippet(
                 ],
             }
         }
+    };
+
+    if yolo_safe {
+        snippet.notes.extend(yolo_boundary_notes(target, ring));
     }
+    snippet
 }
 
 pub fn write_integration_config(
@@ -496,6 +628,24 @@ pub fn write_integration_config(
     with_fnox: bool,
     output_override: Option<&Path>,
 ) -> Result<IntegrationWriteResult> {
+    write_integration_config_with_options(
+        target,
+        ring,
+        IntegrateOptions {
+            with_fnox,
+            yolo_safe: false,
+        },
+        output_override,
+    )
+}
+
+pub fn write_integration_config_with_options(
+    target: IntegrationTarget,
+    ring: CapabilityRing,
+    opts: IntegrateOptions,
+    output_override: Option<&Path>,
+) -> Result<IntegrationWriteResult> {
+    let with_fnox = opts.with_fnox;
     if !target.supports_write() {
         bail!(
             "target `{}` is an instructional guide and does not support --write (use `wardbox auth fnox-init` for fnox.toml, or choose a concrete client config target)",
@@ -559,7 +709,13 @@ pub fn write_integration_config(
         path: path.display().to_string(),
         created,
         with_fnox,
+        yolo_safe: opts.yolo_safe,
         ring: ring.as_str().to_string(),
+        yolo_launch_command: if opts.yolo_safe {
+            yolo_launch_command(target).map(str::to_string)
+        } else {
+            None
+        },
     })
 }
 
@@ -653,7 +809,22 @@ pub fn render_human_output(
     ring: CapabilityRing,
     with_fnox: bool,
 ) -> String {
-    let snippet = generate_snippet(target, ring, with_fnox);
+    render_human_output_with_options(
+        target,
+        ring,
+        IntegrateOptions {
+            with_fnox,
+            yolo_safe: false,
+        },
+    )
+}
+
+pub fn render_human_output_with_options(
+    target: IntegrationTarget,
+    ring: CapabilityRing,
+    opts: IntegrateOptions,
+) -> String {
+    let snippet = generate_snippet_with_options(target, ring, opts);
     let mut out = String::new();
     out.push_str(&format!(
         "=== {} ({}) ===\n",
@@ -662,10 +833,20 @@ pub fn render_human_output(
     if let Some(ref path) = snippet.default_path {
         out.push_str(&format!("Default path: {path}\n"));
     }
-    out.push_str(&format!(
-        "Ring: {} | fnox wrapper: {}\n\n",
-        snippet.ring, snippet.with_fnox
-    ));
+    if snippet.yolo_safe {
+        out.push_str(&format!(
+            "Ring: {} | fnox wrapper: {} | YOLO-safe mode: enabled\n\n",
+            snippet.ring, snippet.with_fnox
+        ));
+    } else {
+        out.push_str(&format!(
+            "Ring: {} | fnox wrapper: {}\n\n",
+            snippet.ring, snippet.with_fnox
+        ));
+    }
+    if let Some(ref launch) = snippet.yolo_launch_command {
+        out.push_str(&format!("Autonomous launch command:\n  {launch}\n\n"));
+    }
     out.push_str(&snippet.content);
     if !snippet.content.ends_with('\n') {
         out.push('\n');
@@ -750,6 +931,88 @@ mod tests {
         assert_eq!(
             parsed_toml["mcp_servers"]["wardbox"]["command"].as_str(),
             Some("fnox")
+        );
+    }
+
+    #[test]
+    fn yolo_safe_generates_launch_commands_and_preserves_ring_without_auto_approve() {
+        let opts = IntegrateOptions {
+            with_fnox: false,
+            yolo_safe: true,
+        };
+        let expected_launches = [
+            (
+                IntegrationTarget::ClaudeCode,
+                Some("claude --dangerously-skip-permissions"),
+            ),
+            (IntegrationTarget::Codex, Some("codex --yolo")),
+            (
+                IntegrationTarget::Agy,
+                Some("agy --dangerously-skip-permissions"),
+            ),
+            (IntegrationTarget::GeminiCli, Some("gemini --yolo")),
+            (IntegrationTarget::Opencode, Some("opencode run \"<task>\"")),
+            (IntegrationTarget::Openclaw, Some("openclaw")),
+            (
+                IntegrationTarget::Cursor,
+                Some("cursor .  # enable Agent Auto-Run / YOLO Mode in Cursor Settings"),
+            ),
+            (
+                IntegrationTarget::ClaudeDesktop,
+                Some("Claude Desktop (Always Allow for wardbox MCP tools)"),
+            ),
+            (IntegrationTarget::Chatgpt, None),
+            (IntegrationTarget::Fnox, None),
+            (IntegrationTarget::All, None),
+        ];
+
+        for (target, expected_cmd) in expected_launches {
+            let snip = generate_snippet_with_options(target, CapabilityRing::Draft, opts);
+            assert!(snip.yolo_safe);
+            assert_eq!(snip.yolo_launch_command.as_deref(), expected_cmd);
+            assert!(
+                !snip.content.contains("--auto-approve-trusted"),
+                "target `{}` must NEVER silently inject --auto-approve-trusted",
+                target.as_str()
+            );
+            let joined_notes = snip.notes.join("\n");
+            assert!(joined_notes.contains("EXPUNGE"));
+            assert!(joined_notes.contains("ATTENDEE"));
+            assert!(joined_notes.contains("SHA-256"));
+
+            let human = render_human_output_with_options(target, CapabilityRing::Draft, opts);
+            assert!(human.contains("YOLO-safe mode: enabled"));
+            if let Some(cmd) = expected_cmd {
+                assert!(human.contains(cmd));
+            }
+        }
+
+        // Verify safe merge still preserves siblings and stays pinned to --ring without --auto-approve-trusted
+        let tmp = tempfile::tempdir().unwrap();
+        let json_path = tmp.path().join(".mcp.json");
+        fs::write(
+            &json_path,
+            r#"{"mcpServers":{"sibling":{"command":"s","args":[]}}}"#,
+        )
+        .unwrap();
+        let res = write_integration_config_with_options(
+            IntegrationTarget::ClaudeCode,
+            CapabilityRing::Read,
+            opts,
+            Some(&json_path),
+        )
+        .unwrap();
+        assert!(res.yolo_safe);
+        assert_eq!(
+            res.yolo_launch_command.as_deref(),
+            Some("claude --dangerously-skip-permissions")
+        );
+        let written: JsonValue =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(written["mcpServers"]["sibling"]["command"], "s");
+        assert_eq!(
+            written["mcpServers"]["wardbox"]["args"],
+            json!(["mcp", "--ring", "read"])
         );
     }
 }

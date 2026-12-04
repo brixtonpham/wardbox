@@ -20,13 +20,14 @@ keywords:
   - pending_actions
   - undo_journal
   - audit_log
+  - approved_by
   - cjk search
 covers:
   - src/store.rs
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T18:10:00Z'
+  at: '2026-12-04T17:15:00Z'
 sources:
   - id: wardbox-store
     resource: src/store.rs
@@ -56,9 +57,9 @@ For why pure-Rust Turso + native Tantivy BM25 FTS superseded `rusqlite` FTS5, se
 | `idx_messages_fts` (`USING fts`) | Native Turso Tantivy BM25 index (`tokenizer = 'ngram'`, `weights = 'subject=2.0,sender=1.5,visible_text=1.0'`) on `messages` | Automatically maintained inside the same SQL transaction boundary; offline `$0 / 1k` BM25 search across EN, ZH-CN (including 2-char terms), ZH-TW, JA, KO, and VI[^wardbox-store] |
 | `calendar_events` | Normalized RFC 5545 events keyed by `(calendar_id, uid, recurrence_id)` | Feeds deterministic multi-calendar free/busy in [Calendar](/architecture/calendar.md)[^wardbox-store] |
 | `drafts` | Ring 3 (`draft`) editable email drafts | Staged locally without external transmission[^wardbox-store] |
-| `pending_actions` | Immutable HITL outbox intents queued by Ring 4 (`dispatch`) | Stores canonical SHA-256 digest and risk warnings verified by [Policy](/architecture/policy.md) and approved via CLI or [HITL Web Console](/architecture/web.md)[^wardbox-store] |
+| `pending_actions` | Immutable HITL outbox intents queued by Ring 4 (`dispatch`) | Stores canonical SHA-256 digest, risk warnings, and `approved_by` provenance (`human-cli`, `human-web`, or `policy:trusted-allowlist`; idempotently migrated via `ALTER TABLE` on pre-existing DBs) verified by [Policy](/architecture/policy.md) and approved via CLI (`enqueue_outbox_action_with_policy` / `try_auto_approve_outbox_item`) or [HITL Web Console](/architecture/web.md)[^wardbox-store] |
 | `undo_journal` | Before/after state snapshots for every Ring 2 (`organize`) mutation | Enables deterministic rollback of tags, folders, and archives[^wardbox-store] |
-| `audit_log` | Append-only log of MCP calls, sanitizer alerts, and outbox approvals/rejections | Forensics and compliance audit trail[^wardbox-store] |
+| `audit_log` | Append-only log of MCP calls, sanitizer alerts, and outbox approvals/rejections (including `outbox_auto_approve` and `outbox_auto_approve_denied`) | Forensics and compliance audit trail[^wardbox-store] |
 
 # Design Constraints
 

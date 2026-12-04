@@ -16,6 +16,7 @@ keywords:
   - 7-day expiry
   - in production
   - byo gcp
+  - microsoft entra
   - jmap
   - imap
 covers:
@@ -25,7 +26,7 @@ covers:
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T08:42:00Z'
+  at: '2026-12-04T17:15:00Z'
 sources:
   - id: wardbox-config
     resource: src/config.rs
@@ -41,9 +42,9 @@ Requesting restricted Gmail OAuth scopes (`https://mail.google.com/`, `gmail.rea
 
 # Decision
 
-1. **Never ship a bundled shared Google OAuth Client ID** (`$0/mo` permanent infra cost).[^wardbox-agents]
-2. Support zero-CASA standard protocols first (Fastmail/Stalwart JMAP + CalDAV, Apple iCloud app-specific passwords, Proton Mail Bridge loopback, and 163/QQ/WeCom/Feishu/DingTalk presets).[^wardbox-config]
-3. Ship `wardbox auth google --setup` (`byo_google_oauth_guide()` in `src/config.rs`) guiding users to create a personal Desktop OAuth Client ID and flip Publishing Status to **In Production** (without submitting for public verification) to eliminate the 7-day `invalid_grant` expiry.[^wardbox-config]
+1. **Never ship a bundled shared Google or Microsoft OAuth Client ID** (`$0/mo` permanent infra cost).[^wardbox-agents]
+2. Support zero-CASA standard protocols first (Fastmail/Stalwart JMAP + CalDAV, Apple iCloud app-specific passwords, Proton Mail Bridge loopback, read-only `.ics` feeds, local macOS Apple Calendar, and 163/QQ/WeCom/Feishu/DingTalk presets).[^wardbox-config]
+3. Ship `wardbox auth google --setup` (`byo_google_oauth_guide()`) and `wardbox auth microsoft --setup` (`byo_microsoft_oauth_guide()`) in `src/config.rs`, guiding users to create personal Desktop / Entra ID public-client OAuth apps with `127.0.0.1` PKCE S256 loopback (and flipping Google Publishing Status to **In Production** to eliminate 7-day `invalid_grant` expiry).[^wardbox-config]
 4. Enforce conservative per-account `daily_sync_mb` caps (default `1024 MB` for Gmail, well under Gmail's ~2.5 GB/day IMAP lockout threshold) and bypass `proxy_url` on `127.0.0.1` / `localhost` OAuth callbacks.[^wardbox-config]
 
 # Consequences
