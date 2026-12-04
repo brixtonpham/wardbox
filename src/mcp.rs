@@ -1162,39 +1162,39 @@ fn render_oauth_consent_page(
 <style>
 :root {{
   color-scheme: light dark;
-  --bg: #F8F9FB;
+  --bg: #F3F5F7;
   --surface: #FFFFFF;
-  --subtle: #F2F4F7;
-  --border: #E4E7EC;
-  --ink: #0D0F12;
-  --muted: #667085;
-  --accent: #1877F2;
-  --badge-bg: #EFF8FF;
-  --badge-ink: #175CD3;
-  --badge-border: #B2DDFF;
-  --crit-bg: #FEF3F2;
-  --crit-ink: #B42318;
-  --crit-border: #FECDCA;
-  --btn-bg: #0D0F12;
+  --subtle: rgba(5, 54, 89, 0.055);
+  --ink: #15110C;
+  --muted: #5B6B7A;
+  --accent: #0064E0;
+  --accent-soft: rgba(0, 130, 251, 0.16);
+  --badge-bg: #C5DDFC;
+  --badge-ink: #042F97;
+  --crit-bg: #FAC4BF;
+  --crit-ink: #7B0210;
+  --btn-bg: #1B1B1B;
   --btn-ink: #FFFFFF;
+  --btn-hover: #333333;
+  --dialog-shadow: 0 4px 6px rgba(0, 0, 0, 0.07), 0 12px 24px rgba(0, 0, 0, 0.11);
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: #0B0D11;
-    --surface: #12151C;
-    --subtle: #1A1E28;
-    --border: #252B3B;
-    --ink: #F5F7FA;
-    --muted: #8E99AD;
-    --accent: #4D94FF;
-    --badge-bg: rgba(77, 148, 255, 0.14);
-    --badge-ink: #93C5FD;
-    --badge-border: rgba(77, 148, 255, 0.28);
-    --crit-bg: rgba(240, 68, 56, 0.14);
-    --crit-ink: #FCA5A5;
-    --crit-border: rgba(240, 68, 56, 0.28);
-    --btn-bg: #F5F7FA;
-    --btn-ink: #0D0F12;
+    --bg: #17171A;
+    --surface: #27272B;
+    --subtle: rgba(255, 255, 255, 0.07);
+    --ink: #EBEDF0;
+    --muted: #9398A1;
+    --accent: #52A8FF;
+    --accent-soft: rgba(0, 130, 251, 0.24);
+    --badge-bg: rgba(0, 130, 251, 0.24);
+    --badge-ink: #AFD7FF;
+    --crit-bg: rgba(235, 64, 52, 0.24);
+    --crit-ink: #FFB2B8;
+    --btn-bg: #FFFFFF;
+    --btn-ink: #15110C;
+    --btn-hover: #E5E7EB;
+    --dialog-shadow: 0 4px 10px rgba(0, 0, 0, 0.34), 0 16px 32px rgba(0, 0, 0, 0.44);
   }}
 }}
 * {{ box-sizing: border-box; }}
@@ -1207,18 +1207,19 @@ body {{
   padding: 24px;
   background: var(--bg);
   color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  font-family: "Figtree", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
   font-size: 14px;
   line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
 }}
 .card {{
   width: 100%;
   max-width: 480px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
+  border: 0;
+  border-radius: 16px;
   padding: 28px;
-  box-shadow: 0 2px 10px rgba(13, 15, 18, 0.06);
+  box-shadow: var(--dialog-shadow);
 }}
 .brand {{
   display: flex;
@@ -1227,25 +1228,26 @@ body {{
   margin-bottom: 18px;
 }}
 .brand-name {{
-  font-weight: 700;
+  font-weight: 600;
   font-size: 15px;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }}
 .badge {{
   display: inline-flex;
   align-items: center;
-  padding: 2px 10px;
+  padding: 3px 10px;
   border-radius: 9999px;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   background: var(--badge-bg);
   color: var(--badge-ink);
-  border: 1px solid var(--badge-border);
+  border: 0;
 }}
 h1 {{
   margin: 0 0 8px;
-  font-size: 20px;
-  line-height: 1.3;
+  font-size: 22px;
+  font-weight: 600;
+  line-height: 1.25;
   letter-spacing: -0.02em;
 }}
 .lead {{
@@ -1254,9 +1256,9 @@ h1 {{
 }}
 .meta {{
   background: var(--subtle);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 14px;
+  border: 0;
+  border-radius: 12px;
+  padding: 14px 16px;
   margin-bottom: 18px;
 }}
 .meta-row {{
@@ -1282,42 +1284,54 @@ h1 {{
 .alert {{
   background: var(--crit-bg);
   color: var(--crit-ink);
-  border: 1px solid var(--crit-border);
-  border-radius: 10px;
-  padding: 10px 12px;
+  border: 0;
+  border-radius: 12px;
+  padding: 12px 14px;
   margin-bottom: 16px;
   font-size: 13px;
+  font-weight: 500;
 }}
 label {{
   display: block;
-  font-weight: 600;
+  font-weight: 500;
   margin-bottom: 6px;
-  font-size: 13px;
+  font-size: 13.5px;
 }}
 input[type="password"] {{
   width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface);
+  padding: 11px 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--subtle);
   color: var(--ink);
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
   font-size: 13px;
   margin-bottom: 16px;
+  outline: none;
+  transition: box-shadow 140ms ease;
+}}
+input[type="password"]:focus {{
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }}
 button {{
   width: 100%;
-  padding: 11px 16px;
+  height: 40px;
+  padding: 0 16px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--btn-bg);
   color: var(--btn-ink);
+  font-family: inherit;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
+  transition: background-color 140ms ease;
+}}
+button:hover {{
+  background: var(--btn-hover);
 }}
 .foot {{
-  margin-top: 14px;
+  margin-top: 16px;
   font-size: 12px;
   color: var(--muted);
   text-align: center;
