@@ -935,26 +935,43 @@ PROF_SECRET = { default = "wardbox-fnox-profile-ok" }
     )
     .unwrap();
 
-    let resolved =
-        resolve_secret_ref_with_fnox_config("fnox:TEST_SECRET", Some(&fnox_toml)).unwrap();
-    assert_eq!(resolved.expose_secret(), "wardbox-fnox-e2e-ok");
+    let fnox_available = Command::new("fnox")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
 
-    let resolved_prof =
-        resolve_secret_ref_with_fnox_config("fnox:personal:PROF_SECRET", Some(&fnox_toml)).unwrap();
-    assert_eq!(resolved_prof.expose_secret(), "wardbox-fnox-profile-ok");
+    if fnox_available {
+        let resolved =
+            resolve_secret_ref_with_fnox_config("fnox:TEST_SECRET", Some(&fnox_toml)).unwrap();
+        assert_eq!(resolved.expose_secret(), "wardbox-fnox-e2e-ok");
 
-    // Pipe a new secret over stdin via store_secret_in_fnox (never argv) and read it back.
-    store_secret_in_fnox(
-        "WARDBOX_STORED_TOKEN",
-        "stdin-secret-value-42",
-        None,
-        Some("plain"),
-        Some(&fnox_toml),
-    )
-    .unwrap();
-    let roundtrip =
-        resolve_secret_ref_with_fnox_config("fnox:WARDBOX_STORED_TOKEN", Some(&fnox_toml)).unwrap();
-    assert_eq!(roundtrip.expose_secret(), "stdin-secret-value-42");
+        let resolved_prof =
+            resolve_secret_ref_with_fnox_config("fnox:personal:PROF_SECRET", Some(&fnox_toml))
+                .unwrap();
+        assert_eq!(resolved_prof.expose_secret(), "wardbox-fnox-profile-ok");
+
+        // Pipe a new secret over stdin via store_secret_in_fnox (never argv) and read it back.
+        store_secret_in_fnox(
+            "WARDBOX_STORED_TOKEN",
+            "stdin-secret-value-42",
+            None,
+            Some("plain"),
+            Some(&fnox_toml),
+        )
+        .unwrap();
+        let roundtrip =
+            resolve_secret_ref_with_fnox_config("fnox:WARDBOX_STORED_TOKEN", Some(&fnox_toml))
+                .unwrap();
+        assert_eq!(roundtrip.expose_secret(), "stdin-secret-value-42");
+    } else {
+        let err = resolve_secret_ref_with_fnox_config("fnox:TEST_SECRET", Some(&fnox_toml))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.to_ascii_lowercase().contains("fnox"),
+            "missing fnox error should guide user clearly: {err}"
+        );
+    }
 
     // CLI `wardbox auth fnox-init` produces a valid fnox.toml manifest.
     let bin = env!("CARGO_BIN_EXE_wardbox");
@@ -1264,27 +1281,20 @@ async fn real_loopback_jmap_sync_and_outbox_dispatch() {
     });
 
     let tmp = tempfile::tempdir().unwrap();
-    let fnox_toml = tmp.path().join("fnox.toml");
-    std::fs::write(
-        &fnox_toml,
-        "default_provider = \"plain\"\n[providers.plain]\ntype = \"plain\"\n[secrets]\nJMAP_TOK = { default = \"jmap-e2e-token\" }\n",
-    )
-    .unwrap();
+    let token_file = tmp.path().join("jmap-token.txt");
+    std::fs::write(&token_file, "jmap-e2e-token\n").unwrap();
 
     let account = AccountConfig {
         id: "fastmail-e2e".into(),
         email: "alice@fastmail.com".into(),
         provider: "fastmail".into(),
-        secret_ref: Some("fnox:JMAP_TOK".into()),
+        secret_ref: Some(format!("file:{}", token_file.display())),
         jmap_url: Some(format!("http://{addr}/.well-known/jmap")),
         ..AccountConfig::default()
     };
 
     let store = Store::open_in_memory().await.unwrap();
-    let opts = SyncOptions {
-        fnox_config: Some(fnox_toml.clone()),
-        ..SyncOptions::default()
-    };
+    let opts = SyncOptions::default();
 
     // 1. Live JMAP Sync
     let rep = sync_jmap_account(&store, &account, &opts).await.unwrap();
@@ -1324,15 +1334,9 @@ async fn real_loopback_jmap_sync_and_outbox_dispatch() {
         .unwrap();
 
     assert!(
-        dispatch_outbox_item_with_fnox_config(
-            &store,
-            &account,
-            &pending,
-            "human-cli",
-            Some(&fnox_toml)
-        )
-        .await
-        .is_err(),
+        dispatch_outbox_item_with_fnox_config(&store, &account, &pending, "human-cli", None)
+            .await
+            .is_err(),
         "must refuse dispatch while outbox status is pending"
     );
 
@@ -1345,15 +1349,10 @@ async fn real_loopback_jmap_sync_and_outbox_dispatch() {
         )
         .await
         .unwrap();
-    let receipt = dispatch_outbox_item_with_fnox_config(
-        &store,
-        &account,
-        &approved,
-        "human-cli",
-        Some(&fnox_toml),
-    )
-    .await
-    .unwrap();
+    let receipt =
+        dispatch_outbox_item_with_fnox_config(&store, &account, &approved, "human-cli", None)
+            .await
+            .unwrap();
     assert_eq!(receipt.protocol, "jmap");
     assert_eq!(receipt.remote_id.as_deref(), Some("sub-99"));
 
