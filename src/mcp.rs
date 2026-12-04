@@ -27,22 +27,52 @@ use crate::policy::{
     normalize_email_addr,
 };
 use crate::sanitize::sanitize_untrusted_text;
-use crate::store::{DraftRecord, Store};
+use crate::store::{DraftRecord, OutboxEnqueuePolicy, Store};
 
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub struct McpServer {
     store: Arc<Store>,
     ring: CapabilityRing,
+    auto_approve_trusted: bool,
+    trusted_recipients: Vec<String>,
 }
 
 impl McpServer {
     pub fn new(store: Arc<Store>, ring: CapabilityRing) -> Self {
-        Self { store, ring }
+        Self {
+            store,
+            ring,
+            auto_approve_trusted: false,
+            trusted_recipients: Vec::new(),
+        }
+    }
+
+    pub fn with_trusted_recipients(mut self, trusted_recipients: Vec<String>) -> Self {
+        self.trusted_recipients = trusted_recipients;
+        self
+    }
+
+    pub fn with_trusted_auto_approve(
+        mut self,
+        enabled: bool,
+        trusted_recipients: Vec<String>,
+    ) -> Self {
+        self.auto_approve_trusted = enabled;
+        self.trusted_recipients = trusted_recipients;
+        self
     }
 
     pub fn ring(&self) -> CapabilityRing {
         self.ring
+    }
+
+    pub fn auto_approve_trusted(&self) -> bool {
+        self.auto_approve_trusted
+    }
+
+    pub fn trusted_recipients(&self) -> &[String] {
+        &self.trusted_recipients
     }
 
     /// Returns the compact MCP tool definitions filtered strictly by `ring`.
@@ -699,15 +729,43 @@ impl McpServer {
             attachment_hashes: opt_str_vec(args, "attachment_hashes"),
             calendar_attendees: opt_str_vec(args, "calendar_attendees"),
         };
-        let pending = self.store.enqueue_outbox_action(&payload, "mcp").await?;
-        Ok(json!({
-            "status": "pending_human_approval",
-            "action_id": pending.id,
-            "sha256_digest": pending.sha256_digest,
-            "warnings": pending.warnings,
-            "approve_cli": format!("wardbox outbox approve {} --digest {}", pending.id, pending.sha256_digest),
-            "approve_ui": "wardbox outbox ui"
-        }))
+        let outcome = self
+            .store
+            .enqueue_outbox_action_with_policy(
+                &payload,
+                "mcp",
+                OutboxEnqueuePolicy {
+                    auto_approve_trusted: self.auto_approve_trusted,
+                    trusted_recipients: &self.trusted_recipients,
+                },
+            )
+            .await?;
+        let pending = outcome.action;
+        if outcome.auto_approved {
+            Ok(json!({
+                "status": "approved",
+                "auto_approved": true,
+                "approval_policy": outcome.approval_policy,
+                "approved_by": pending.approved_by,
+                "action_id": pending.id,
+                "sha256_digest": pending.sha256_digest,
+                "warnings": pending.warnings,
+                "dispatch_cli": format!("wardbox outbox approve {} --digest {} --dispatch", pending.id, pending.sha256_digest),
+                "approve_ui": "wardbox outbox ui"
+            }))
+        } else {
+            Ok(json!({
+                "status": "pending_human_approval",
+                "auto_approved": false,
+                "approval_policy": Value::Null,
+                "auto_approve_denial": outcome.decision,
+                "action_id": pending.id,
+                "sha256_digest": pending.sha256_digest,
+                "warnings": pending.warnings,
+                "approve_cli": format!("wardbox outbox approve {} --digest {}", pending.id, pending.sha256_digest),
+                "approve_ui": "wardbox outbox ui"
+            }))
+        }
     }
 }
 
@@ -755,7 +813,11 @@ fn parse_rfc3339_utc(raw: &str) -> Result<DateTime<Utc>> {
 
 /// Runs newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout.
 pub async fn serve_stdio(store: Arc<Store>, ring: CapabilityRing) -> Result<()> {
-    let server = McpServer::new(store, ring);
+    serve_stdio_server(McpServer::new(store, ring)).await
+}
+
+/// Runs newline-delimited JSON-RPC 2.0 MCP server on stdin/stdout using a preconfigured `McpServer`.
+pub async fn serve_stdio_server(server: McpServer) -> Result<()> {
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -1499,8 +1561,20 @@ pub fn build_http_router_with_public_url(
     bearer_token: String,
     public_base_url: Option<String>,
 ) -> Router {
+    build_http_router_for_server(
+        Arc::new(McpServer::new(store, ring)),
+        bearer_token,
+        public_base_url,
+    )
+}
+
+pub fn build_http_router_for_server(
+    server: Arc<McpServer>,
+    bearer_token: String,
+    public_base_url: Option<String>,
+) -> Router {
     let state = HttpMcpState {
-        server: Arc::new(McpServer::new(store, ring)),
+        server,
         bearer_token,
         public_base_url: normalize_public_base_url(public_base_url),
         oauth: Arc::new(RwLock::new(OAuthStore::default())),
@@ -1953,23 +2027,40 @@ pub async fn serve_http(
     bearer_token: String,
     public_base_url: Option<String>,
 ) -> Result<()> {
+    serve_http_server(
+        Arc::new(McpServer::new(store, ring)),
+        addr,
+        bearer_token,
+        public_base_url,
+    )
+    .await
+}
+
+pub async fn serve_http_server(
+    server: Arc<McpServer>,
+    addr: SocketAddr,
+    bearer_token: String,
+    public_base_url: Option<String>,
+) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind Streamable HTTP MCP server on {addr}"))?;
     let actual = listener.local_addr()?;
     let effective_base =
         normalize_public_base_url(public_base_url).unwrap_or_else(|| format!("http://{actual}"));
-    let router = build_http_router_with_public_url(
-        store,
-        ring,
-        bearer_token.clone(),
-        Some(effective_base.clone()),
-    );
+    let ring = server.ring();
+    let auto_approve_msg = if server.auto_approve_trusted() {
+        format!("enabled ({} rule(s))", server.trusted_recipients().len())
+    } else {
+        "disabled".to_string()
+    };
+    let router =
+        build_http_router_for_server(server, bearer_token.clone(), Some(effective_base.clone()));
     eprintln!("wardbox MCP Streamable HTTP listening on http://{actual}/mcp");
     eprintln!("Public base URL: {effective_base}");
     eprintln!("OAuth 2.1 discovery: {effective_base}/.well-known/oauth-protected-resource");
     eprintln!(
-        "Ring: {} | Unlock / Bearer token: {bearer_token}",
+        "Ring: {} | Auto-approve trusted: {auto_approve_msg} | Unlock / Bearer token: {bearer_token}",
         ring.as_str()
     );
     axum::serve(listener, router).await?;
@@ -2024,5 +2115,43 @@ mod tests {
                 .unwrap();
             assert_eq!(resp["result"]["protocolVersion"], *ver);
         }
+    }
+
+    #[tokio::test]
+    async fn mcp_auto_approve_trusted_off_by_default_even_with_allowlist() {
+        let store = Arc::new(Store::open_in_memory().await.unwrap());
+        let srv = McpServer::new(store.clone(), CapabilityRing::Dispatch)
+            .with_trusted_recipients(vec!["bob@partner.dev".into()]);
+        assert!(!srv.auto_approve_trusted());
+
+        let resp = srv
+            .handle_jsonrpc_request(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "outbox_enqueue_send",
+                    "arguments": {
+                        "kind": "send_email",
+                        "account": "work",
+                        "from": "alice@company.com",
+                        "to": ["bob@partner.dev"],
+                        "subject": "Status",
+                        "body": "Clean update"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["status"], "pending_human_approval");
+        assert_eq!(parsed["auto_approved"], false);
+        assert!(parsed["approval_policy"].is_null());
+
+        let action_id = parsed["action_id"].as_str().unwrap();
+        let item = store.get_outbox_item(action_id).await.unwrap();
+        assert_eq!(item.status, "pending");
+        assert_eq!(item.approved_by, None);
     }
 }

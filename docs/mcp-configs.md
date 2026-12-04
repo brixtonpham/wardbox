@@ -2,11 +2,12 @@
 
 This guide covers connecting `wardbox` to **10 AI clients & tooling workflows** — **Claude Code**, **Claude Desktop**, **Gemini CLI**, **Antigravity CLI (`agy`)**, **OpenAI Codex**, **OpenCode**, **Cursor**, **OpenClaw**, **ChatGPT / Claude.ai Remote MCP (OAuth 2.1)**, and **`fnox` Secret Vault** — plus:
 
-1. **One-command config generator & safe merger** (`wardbox integrate <target> [--with-fnox] [--write]`)
+1. **One-command config generator & safe merger** (`wardbox integrate <target> [--with-fnox] [--yolo-safe] [--write]`)
 2. **ChatGPT & Claude.ai Remote MCP OAuth 2.1** (RFC 9728 / RFC 8414 / RFC 7591 DCR / PKCE S256 over Cloudflare Tunnel or Tailscale Funnel)
 3. **`fnox` secret vault integration** (`fnox:<KEY>`, `wardbox auth fnox-init`, `fnox exec -- wardbox ...`)
-4. **Live IMAP / JMAP / CalDAV sync, BYO Google OAuth PKCE loopback, and SMTP / JMAP outbox dispatch**
+4. **Live IMAP / JMAP / Universal Calendars** (Google CalDAV BYO OAuth2, Outlook/M365 Graph BYO Entra OAuth2, `.ics` / `webcal://` URL feeds, macOS Apple Calendar), and SMTP / JMAP outbox dispatch
 5. **Per-account `socks5h://` Clash / mihomo / Sing-box proxy routing** for hybrid Gmail + 163/QQ/WeCom/Feishu/DingTalk setups
+6. **Safe autonomous ("YOLO") agent workflows** (`wardbox integrate <target> --yolo-safe` and explicit opt-in `trusted_recipients` + `--auto-approve-trusted`)
 
 ---
 
@@ -52,6 +53,41 @@ Pass `--ring <read|organize|draft|dispatch>` when launching `wardbox mcp`. Defau
 | `dispatch` | Enqueue immutable SHA-256 send/RSVP intents into the out-of-band HITL approval outbox | **Out-of-band human approval required** (`wardbox outbox approve <id> --dispatch` or localhost console) |
 
 > **Tip:** Add `--sample` to any `args` array below to test the zero-credential sandbox (preloaded with EN/ZH/TW mail, recurring calendar conflicts, and 3 live indirect prompt-injection attacks) before connecting real accounts.
+
+### Safe Autonomous Mode (`--yolo-safe` & Opt-In `trusted_recipients`)
+
+When running coding agents with skip-permissions flags (`claude --dangerously-skip-permissions`, `codex --yolo`, `agy --dangerously-skip-permissions`, `gemini --yolo`, Cursor Auto-Run, or OpenClaw loops), wardbox enforces the 4-ring boundary in Rust outside the LLM:
+
+```bash
+# Angle A: Generate safe autonomous configs + exact launch commands (keeps --ring pinned, never escalates)
+wardbox integrate claude-code --ring draft --with-fnox --yolo-safe --write
+wardbox integrate codex       --ring draft --with-fnox --yolo-safe --write
+wardbox integrate agy         --ring read  --with-fnox --yolo-safe --write
+wardbox integrate all         --ring read  --yolo-safe
+
+# Angle B (explicit opt-in): auto-approve clean Ring 4 intents whose To/Cc all match `trusted_recipients`
+wardbox mcp --ring dispatch --auto-approve-trusted
+wardbox mcp --ring dispatch --auto-approve-trusted --http 127.0.0.1:7421
+
+# Or evaluate pending outbox items from the CLI against `trusted_recipients`
+wardbox outbox approve --auto-approve-trusted [--dispatch]
+```
+
+Configure `trusted_recipients` in `~/.config/wardbox/config.toml` (accepts exact lowercase emails and exact anchored `@domain.tld` entries; wildcards, bare `@`, and list/header injection fail validation):
+
+```toml
+default_ring = "read"
+
+# Explicit opt-in allowlist used ONLY when --auto-approve-trusted is passed
+trusted_recipients = ["you@example.com", "@yourcompany.com"]
+```
+
+**Fail-closed invariants:**
+- `EXPUNGE`, permanent delete, and `outbox_approve` remain absent from MCP `tools/list` (`< 12 KB` / `< 15 KB` schema budget unchanged).
+- `--yolo-safe` never silently injects `--auto-approve-trusted` or escalates `--ring`.
+- `--auto-approve-trusted` is **off by default**; if `trusted_recipients` is empty, every outbound intent stays `pending`.
+- Hard non-bypassable blocks: any non-empty `Bcc` (even if the `Bcc` address is allowlisted), any recipient outside `trusted_recipients` (including domain-suffix spoofs like `evil-yourcompany.com` or subdomains like `sub.yourcompany.com`), any `SECRET_LEAK_DETECTED` or `QUERY_URL_EXFIL` warning, or any `CalendarInvite`/`CalendarRsvp` attendee mutation forces manual out-of-band approval.
+- Auto-approved items still compute `OutboxPayload::canonical_sha256()`, persist `pending_actions` with `approved_by = "policy:trusted-allowlist"`, and append `outbox_auto_approve` (or `outbox_auto_approve_denied`) to `audit_log`.
 
 ---
 
@@ -306,7 +342,7 @@ Instead, create a free personal Google Cloud OAuth client in 3 minutes (print th
 2. **Enable required APIs**
    - Go to **APIs & Services -> Library** and enable:
      - **Gmail API** (or use IMAP/SMTP `XOAUTH2`)
-     - **Google Calendar API** / **CalDAV API**
+     - **Google Calendar API** / **CalDAV API** (`wardbox auth google` requests the CalDAV scope so Google Calendar syncs via OAuth2 Bearer against `https://apidata.googleusercontent.com/caldav/v2/<email>/events`)
 3. **Configure the OAuth Consent Screen — and flip it to `In Production`**
    - Go to **Google Auth Platform -> Audience** (or **OAuth consent screen**).
    - Select **External** (or **Internal** if you own a Google Workspace org).
@@ -402,3 +438,67 @@ secret_ref = "env:WARDBOX_PROTON_BRIDGE_PW"
 | `socks5://127.0.0.1:1080` | SOCKS5 with local DNS resolution | Internal corporate SOCKS5 proxies |
 | `http://127.0.0.1:7890` | HTTP CONNECT proxy | Clash HTTP port / corporate HTTP proxies |
 | `http://user:pass@host:8080` | Authenticated HTTP proxy | Corporate authenticated gateways |
+
+---
+
+## 11. Universal Calendars (Google CalDAV, Outlook/M365 Graph, `.ics` Feeds, macOS Apple Calendar)
+
+All four calendar transports normalize events through the deterministic RFC 5545 + CLDR timezone engine (`src/calendar.rs`) and pre-LLM sanitizer (`src/sanitize.rs`) into the local Turso `calendar_events` table, automatically feeding `wardbox agenda`, `wardbox freebusy`, and `mail_calendar_schedule_assist`.
+
+### 11.1 Outlook / Microsoft 365 (Graph API + BYO Entra OAuth2)
+
+`wardbox` **never** ships a bundled Microsoft OAuth Client ID. Create a personal Microsoft Entra ID Public Client / Desktop app with `http://127.0.0.1` loopback redirect and delegated `Calendars.ReadWrite` + `offline_access` scopes (print the full guide anytime with `wardbox auth microsoft --setup`):
+
+```bash
+wardbox auth microsoft --setup
+wardbox auth microsoft \
+  --client-id-ref fnox:WARDBOX_MICROSOFT_CLIENT_ID \
+  --tenant common \
+  --save-to-fnox WARDBOX_MICROSOFT_REFRESH_TOKEN
+```
+
+```toml
+[[accounts]]
+id = "m365-work"
+email = "you@company.com"
+provider = "outlook"
+microsoft_tenant = "common"                         # or consumers | organizations | tenant UUID
+oauth_client_id_ref = "fnox:WARDBOX_MICROSOFT_CLIENT_ID"
+oauth_refresh_token_ref = "fnox:WARDBOX_MICROSOFT_REFRESH_TOKEN"
+# Optional: oauth_access_token_ref = "env:WARDBOX_MS_ACCESS_TOKEN" for pre-minted short-lived tokens
+```
+
+### 11.2 Read-Only `.ics` / `webcal://` Subscriptions (Proton Calendar, Notion Calendar, Calendly, Google Secret iCal)
+
+Attach one or more read-only calendar feeds to any `[[accounts]]` block via `ics_urls`. `webcal://` URLs are normalized to `https://`, cloud metadata / link-local / non-HTTPS hosts are rejected (with per-hop redirect SSRF validation), and per-account `proxy_url` is honored:
+
+```toml
+[[accounts]]
+id = "calendars-sub"
+email = "you@proton.me"
+provider = "proton-bridge"
+ics_urls = [
+  "https://calendar.proton.me/api/calendar/v1/url/<token>/calendar.ics",
+  "webcal://example.com/team-holidays.ics",
+]
+# proxy_url = "socks5h://127.0.0.1:7890"            # Optional per-account proxy
+```
+
+### 11.3 macOS Apple Calendar (Local Read-Only via JXA)
+
+On macOS (`#[cfg(target_os = "macos")]`), `wardbox` reads local `Calendar.app` events via zero-`unsafe` JXA (`osascript`) and merges them into local agenda/free-busy queries. macOS prompts once for Calendar privacy permission on first sync; Linux and Windows builds compile cleanly and skip or return a descriptive non-macOS error.
+
+```bash
+# Standalone without any config.toml:
+wardbox sync --apple-calendar
+```
+
+Or enable it permanently on an account in `~/.config/wardbox/config.toml`:
+
+```toml
+[[accounts]]
+id = "apple-cal"
+email = "you@icloud.com"
+provider = "icloud"
+apple_calendar = true
+```

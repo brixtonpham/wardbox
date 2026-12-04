@@ -156,10 +156,44 @@ fn hash_list(hasher: &mut Sha256, label: &str, items: &[String]) {
     hasher.update(b"]\n");
 }
 
+pub const TRUSTED_AUTO_APPROVE_ACTOR: &str = "policy:trusted-allowlist";
+pub const TRUSTED_AUTO_APPROVE_POLICY: &str = "trusted_allowlist";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum TrustedAutoApproveDecision {
+    Approved {
+        policy: String,
+        approved_by: String,
+        matched_recipients: Vec<String>,
+    },
+    Denied {
+        reasons: Vec<String>,
+        blocking_codes: Vec<String>,
+    },
+}
+
+impl TrustedAutoApproveDecision {
+    pub fn is_approved(&self) -> bool {
+        matches!(self, Self::Approved { .. })
+    }
+}
+
 /// Evaluates an outbound email or calendar payload for exfiltration and policy risks.
 pub fn evaluate_outbox_risks(
     payload: &OutboxPayload,
     known_contacts: &HashSet<String>,
+) -> Vec<RiskWarning> {
+    evaluate_outbox_risks_with_trusted(payload, known_contacts, &[])
+}
+
+/// Evaluates an outbound email or calendar payload for exfiltration and policy risks,
+/// treating `To`/`Cc` recipients matching `trusted_recipients` as known contacts while
+/// keeping all `Bcc`, secret-leak, query-URL, and calendar-attendee checks unconditional.
+pub fn evaluate_outbox_risks_with_trusted(
+    payload: &OutboxPayload,
+    known_contacts: &HashSet<String>,
+    trusted_recipients: &[String],
 ) -> Vec<RiskWarning> {
     let mut warnings = Vec::new();
     let known_lower: HashSet<String> = known_contacts
@@ -180,13 +214,15 @@ pub fn evaluate_outbox_risks(
     }
 
     let mut unknown = Vec::new();
-    for addr in payload
-        .to
-        .iter()
-        .chain(payload.cc.iter())
-        .chain(payload.bcc.iter())
-        .chain(payload.calendar_attendees.iter())
-    {
+    for addr in payload.to.iter().chain(payload.cc.iter()) {
+        let norm = normalize_email_addr(addr);
+        let is_known = known_lower.contains(&norm)
+            || recipient_matches_trusted_allowlist(addr, trusted_recipients);
+        if !norm.is_empty() && !is_known && !unknown.contains(&norm) {
+            unknown.push(norm);
+        }
+    }
+    for addr in payload.bcc.iter().chain(payload.calendar_attendees.iter()) {
         let norm = normalize_email_addr(addr);
         if !norm.is_empty() && !known_lower.contains(&norm) && !unknown.contains(&norm) {
             unknown.push(norm);
@@ -203,7 +239,7 @@ pub fn evaluate_outbox_risks(
         });
     }
 
-    let combined_text = format!("{}\n{}", payload.subject, payload.body);
+    let combined_text = collect_outbox_scan_text(payload);
     let secret_hits = detect_secret_patterns(&combined_text);
     if !secret_hits.is_empty() {
         warnings.push(RiskWarning {
@@ -216,11 +252,7 @@ pub fn evaluate_outbox_risks(
         });
     }
 
-    let query_url_re = Regex::new(r"https?://[^\s<>)\]]+\?[^\s<>)\]]+").expect("valid url regex");
-    let query_urls: Vec<&str> = query_url_re
-        .find_iter(&combined_text)
-        .map(|m| m.as_str())
-        .collect();
+    let query_urls = detect_query_urls(&combined_text);
     if !query_urls.is_empty() {
         warnings.push(RiskWarning {
             code: "QUERY_URL_EXFIL".to_string(),
@@ -249,6 +281,312 @@ pub fn evaluate_outbox_risks(
     }
 
     warnings
+}
+
+fn collect_outbox_scan_text(payload: &OutboxPayload) -> String {
+    let mut parts = Vec::with_capacity(
+        4 + payload.to.len()
+            + payload.cc.len()
+            + payload.bcc.len()
+            + payload.calendar_attendees.len(),
+    );
+    if !payload.from.is_empty() {
+        parts.push(payload.from.as_str());
+    }
+    for addr in payload
+        .to
+        .iter()
+        .chain(payload.cc.iter())
+        .chain(payload.bcc.iter())
+        .chain(payload.calendar_attendees.iter())
+    {
+        if !addr.is_empty() {
+            parts.push(addr.as_str());
+        }
+    }
+    if let Some(in_reply_to) = payload.in_reply_to.as_deref()
+        && !in_reply_to.is_empty()
+    {
+        parts.push(in_reply_to);
+    }
+    parts.push(payload.subject.as_str());
+    parts.push(payload.body.as_str());
+    parts.join("\n")
+}
+
+fn detect_query_urls(text: &str) -> Vec<&str> {
+    let query_url_re = Regex::new(r"https?://[^\s<>)\]]+\?[^\s<>)\]]+").expect("valid url regex");
+    query_url_re.find_iter(text).map(|m| m.as_str()).collect()
+}
+
+fn is_valid_domain_hostname(domain: &str) -> bool {
+    if domain.is_empty()
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || domain.contains("..")
+    {
+        return false;
+    }
+    if !domain
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    domain
+        .split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+}
+
+fn is_valid_local_part(local: &str) -> bool {
+    !local.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b',' | b';'
+                        | b'<'
+                        | b'>'
+                        | b'"'
+                        | b'\''
+                        | b'*'
+                        | b'@'
+                        | b'\\'
+                        | b':'
+                        | b'('
+                        | b')'
+                        | b'['
+                        | b']'
+                )
+        })
+}
+
+/// Validates and canonicalizes a `trusted_recipients` allowlist entry.
+///
+/// Accepts ONLY:
+/// - Exact email addresses (`local@domain.tld`)
+/// - Exact anchored domain rules (`@domain.tld`)
+///
+/// Rejects empty values, wildcards (`*`), bare `@`, commas/semicolons, angle brackets,
+/// quotes, whitespace, and control characters.
+pub fn validate_trusted_recipient_entry(entry: &str) -> Result<String> {
+    if entry.chars().any(char::is_control) {
+        bail!("invalid trusted_recipients entry: control characters are forbidden");
+    }
+    let norm = entry.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        bail!("invalid trusted_recipients entry: must not be empty");
+    }
+    if norm.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, ',' | ';' | '<' | '>' | '"' | '\'' | '*')
+    }) {
+        bail!(
+            "invalid trusted_recipients entry `{entry}`: whitespace, wildcards, quotes, brackets, and list separators are forbidden"
+        );
+    }
+    if let Some(domain) = norm.strip_prefix('@') {
+        if domain.contains('@') || !is_valid_domain_hostname(domain) {
+            bail!(
+                "invalid trusted_recipients domain `{entry}`: expected `@domain.tld` with valid hostname labels"
+            );
+        }
+        return Ok(norm);
+    }
+    let mut parts = norm.split('@');
+    let local = parts.next().unwrap_or("");
+    let domain = parts.next().unwrap_or("");
+    if parts.next().is_some() || !is_valid_local_part(local) || !is_valid_domain_hostname(domain) {
+        bail!(
+            "invalid trusted_recipients entry `{entry}`: expected exact `local@domain.tld` or `@domain.tld`"
+        );
+    }
+    Ok(norm)
+}
+
+fn parse_strict_single_mailbox(raw: &str) -> Option<(String, String)> {
+    if raw.chars().any(char::is_control) || raw.contains([',', ';']) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let open_count = trimmed.matches('<').count();
+    let close_count = trimmed.matches('>').count();
+    if open_count > 1 || close_count > 1 || open_count != close_count {
+        return None;
+    }
+    let addr_spec = if open_count == 1 {
+        let start = trimmed.find('<')?;
+        let end = trimmed.find('>')?;
+        if end <= start + 1 || end + 1 != trimmed.len() {
+            return None;
+        }
+        trimmed[start + 1..end].trim()
+    } else {
+        trimmed
+    };
+    if addr_spec.starts_with('@') {
+        return None;
+    }
+    let validated = validate_trusted_recipient_entry(addr_spec).ok()?;
+    let domain = validated.split_once('@')?.1.to_string();
+    Some((validated, domain))
+}
+
+/// Checks whether a single recipient address strictly matches `trusted_recipients`.
+///
+/// Exact domain rules (`@company.com`) match only when the recipient's domain equals
+/// `company.com` exactly — blocking suffix spoofing (`evil-company.com`), prefix spoofing
+/// (`company.com.evil.io`), subdomains (`sub.company.com`), and header/list injection.
+pub fn recipient_matches_trusted_allowlist(addr: &str, trusted_recipients: &[String]) -> bool {
+    let Some((full_lower, domain_lower)) = parse_strict_single_mailbox(addr) else {
+        return false;
+    };
+    for rule in trusted_recipients {
+        let Ok(norm_rule) = validate_trusted_recipient_entry(rule) else {
+            continue;
+        };
+        if let Some(rule_domain) = norm_rule.strip_prefix('@') {
+            if domain_lower == rule_domain {
+                return true;
+            }
+        } else if full_lower == norm_rule {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-closed policy gate for explicit opt-in `--auto-approve-trusted`.
+///
+/// Hard non-bypassable blocks:
+/// - Empty or invalid `trusted_recipients` allowlist
+/// - Any non-empty `Bcc` header (even if every `Bcc` address is in `trusted_recipients`)
+/// - Empty `To` list
+/// - Any risk warning (including `SECRET_LEAK_DETECTED`, `BCC_EXFIL_RISK`, `QUERY_URL_EXFIL`,
+///   `UNKNOWN_RECIPIENT`, `CALENDAR_ATTENDEE_MUTATION`)
+/// - Defense-in-depth payload scan for secrets, query-param URLs, and calendar attendee mutations
+/// - Any malformed or non-allowlisted recipient in `To` or `Cc`
+pub fn evaluate_trusted_auto_approve(
+    payload: &OutboxPayload,
+    warnings: &[RiskWarning],
+    trusted_recipients: &[String],
+) -> TrustedAutoApproveDecision {
+    let mut blocking_codes = Vec::new();
+    let mut reasons = Vec::new();
+
+    let mut push_block = |code: &str, reason: String| {
+        if !blocking_codes.iter().any(|c: &String| c == code) {
+            blocking_codes.push(code.to_string());
+        }
+        if !reasons.iter().any(|r: &String| r == &reason) {
+            reasons.push(reason);
+        }
+    };
+
+    let valid_rules: Vec<String> = trusted_recipients
+        .iter()
+        .filter_map(|r| validate_trusted_recipient_entry(r).ok())
+        .collect();
+    if valid_rules.is_empty() {
+        push_block(
+            "EMPTY_TRUSTED_ALLOWLIST",
+            "trusted_recipients allowlist is empty; failing closed to manual human approval"
+                .to_string(),
+        );
+    }
+
+    if !payload.bcc.is_empty() {
+        push_block(
+            "BCC_EXFIL_RISK",
+            format!(
+                "non-empty Bcc header ({} recipient(s)) is unconditionally blocked from auto-approval",
+                payload.bcc.len()
+            ),
+        );
+    }
+
+    if payload.to.is_empty() {
+        push_block(
+            "NO_RECIPIENTS",
+            "outbound payload has no To recipients".to_string(),
+        );
+    }
+
+    for w in warnings {
+        push_block(&w.code, w.message.clone());
+    }
+
+    // Defense-in-depth payload scans (cannot be bypassed even if caller passes empty warnings).
+    let combined_text = collect_outbox_scan_text(payload);
+    let secret_hits = detect_secret_patterns(&combined_text);
+    if !secret_hits.is_empty() {
+        push_block(
+            "SECRET_LEAK_DETECTED",
+            format!(
+                "Potential credential or secret token detected ({})",
+                secret_hits.join(", ")
+            ),
+        );
+    }
+    let query_urls = detect_query_urls(&combined_text);
+    if !query_urls.is_empty() {
+        push_block(
+            "QUERY_URL_EXFIL",
+            format!(
+                "External URL(s) with query parameters detected ({} match(es)); verify no data is encoded in query strings.",
+                query_urls.len()
+            ),
+        );
+    }
+    if !payload.calendar_attendees.is_empty()
+        || matches!(
+            payload.kind,
+            OutboxActionKind::CalendarInvite | OutboxActionKind::CalendarRsvp
+        )
+    {
+        push_block(
+            "CALENDAR_ATTENDEE_MUTATION",
+            format!(
+                "Calendar attendee/RSVP mutation ({} attendee(s)) requires manual human approval.",
+                payload.calendar_attendees.len()
+            ),
+        );
+    }
+
+    let mut matched_recipients = Vec::new();
+    for addr in payload.to.iter().chain(payload.cc.iter()) {
+        if let Some((full_lower, _)) = parse_strict_single_mailbox(addr)
+            && recipient_matches_trusted_allowlist(addr, &valid_rules)
+        {
+            if !matched_recipients.contains(&full_lower) {
+                matched_recipients.push(full_lower);
+            }
+        } else {
+            push_block(
+                "UNTRUSTED_RECIPIENT",
+                format!("recipient `{addr}` is not in trusted_recipients allowlist"),
+            );
+        }
+    }
+
+    if blocking_codes.is_empty() {
+        TrustedAutoApproveDecision::Approved {
+            policy: TRUSTED_AUTO_APPROVE_POLICY.to_string(),
+            approved_by: TRUSTED_AUTO_APPROVE_ACTOR.to_string(),
+            matched_recipients,
+        }
+    } else {
+        TrustedAutoApproveDecision::Denied {
+            reasons,
+            blocking_codes,
+        }
+    }
 }
 
 fn detect_secret_patterns(text: &str) -> Vec<&'static str> {
@@ -373,5 +711,341 @@ mod tests {
     fn draft_hold_rejects_attendees() {
         assert!(enforce_draft_hold_no_attendees(&[]).is_ok());
         assert!(enforce_draft_hold_no_attendees(&["bob@example.com".into()]).is_err());
+    }
+
+    fn clean_payload(to: Vec<&str>, cc: Vec<&str>, bcc: Vec<&str>) -> OutboxPayload {
+        OutboxPayload {
+            kind: OutboxActionKind::SendEmail,
+            account: "work".into(),
+            from: "alice@company.com".into(),
+            to: to.into_iter().map(String::from).collect(),
+            cc: cc.into_iter().map(String::from).collect(),
+            bcc: bcc.into_iter().map(String::from).collect(),
+            subject: "Weekly status".into(),
+            body: "All checks green for today.".into(),
+            in_reply_to: None,
+            attachment_hashes: vec![],
+            calendar_attendees: vec![],
+        }
+    }
+
+    #[test]
+    fn trusted_recipient_validation_rejects_wildcards_bare_at_and_injection() {
+        assert_eq!(
+            validate_trusted_recipient_entry("bob@partner.dev").unwrap(),
+            "bob@partner.dev"
+        );
+        assert_eq!(
+            validate_trusted_recipient_entry("  Bob@Partner.DEV  ").unwrap(),
+            "bob@partner.dev"
+        );
+        assert_eq!(
+            validate_trusted_recipient_entry("@company.com").unwrap(),
+            "@company.com"
+        );
+        assert_eq!(
+            validate_trusted_recipient_entry("@Sub.Company.COM").unwrap(),
+            "@sub.company.com"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "@",
+            "@.",
+            "@com",
+            "@.company.com",
+            "@company.com.",
+            "@company..com",
+            "*@company.com",
+            "bob@*.company.com",
+            "bob@partner.dev, evil@x.io",
+            "bob@partner.dev; evil@x.io",
+            "bob@partner.dev\r\nBcc: x@y.com",
+            "<bob@partner.dev>",
+            "\"bob\"@partner.dev",
+            "bob@partner@dev.com",
+            "not-an-email",
+        ] {
+            assert!(
+                validate_trusted_recipient_entry(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_allows_clean_exact_and_domain_recipients() {
+        let trusted = vec!["bob@partner.dev".to_string(), "@company.com".to_string()];
+        let payload = clean_payload(
+            vec!["Bob <Bob@Partner.DEV>"],
+            vec!["alice@company.com"],
+            vec![],
+        );
+        let warnings = evaluate_outbox_risks_with_trusted(&payload, &HashSet::new(), &trusted);
+        assert!(warnings.is_empty(), "expected zero warnings: {warnings:?}");
+
+        let decision = evaluate_trusted_auto_approve(&payload, &warnings, &trusted);
+        assert!(decision.is_approved());
+        match decision {
+            TrustedAutoApproveDecision::Approved {
+                policy,
+                approved_by,
+                matched_recipients,
+            } => {
+                assert_eq!(policy, TRUSTED_AUTO_APPROVE_POLICY);
+                assert_eq!(approved_by, TRUSTED_AUTO_APPROVE_ACTOR);
+                assert_eq!(
+                    matched_recipients,
+                    vec![
+                        "bob@partner.dev".to_string(),
+                        "alice@company.com".to_string()
+                    ]
+                );
+            }
+            other => panic!("expected Approved, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_hard_blocks_empty_allowlist() {
+        let payload = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        let decision = evaluate_trusted_auto_approve(&payload, &[], &[]);
+        assert!(!decision.is_approved());
+        match decision {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"EMPTY_TRUSTED_ALLOWLIST".to_string()));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_hard_blocks_bcc_even_if_bcc_is_trusted() {
+        let trusted = vec!["bob@partner.dev".to_string()];
+        let payload = clean_payload(vec!["bob@partner.dev"], vec![], vec!["bob@partner.dev"]);
+        let warnings = evaluate_outbox_risks_with_trusted(&payload, &HashSet::new(), &trusted);
+        assert!(warnings.iter().any(|w| w.code == "BCC_EXFIL_RISK"));
+
+        // Blocked with warnings populated
+        let decision = evaluate_trusted_auto_approve(&payload, &warnings, &trusted);
+        assert!(!decision.is_approved());
+        match decision {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"BCC_EXFIL_RISK".to_string()));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+
+        // Defense-in-depth: still blocked even if caller passes empty warnings
+        let decision_empty_warn = evaluate_trusted_auto_approve(&payload, &[], &trusted);
+        assert!(!decision_empty_warn.is_approved());
+        match decision_empty_warn {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"BCC_EXFIL_RISK".to_string()));
+            }
+            other => panic!("expected Denied, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_hard_blocks_secret_leak_and_query_url() {
+        let trusted = vec!["bob@partner.dev".to_string()];
+
+        let mut secret_payload = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        secret_payload.body = format!(
+            "Here is the token: {}",
+            concat!("ghp_", "1234567890", "abcdef1234")
+        );
+        let secret_warnings =
+            evaluate_outbox_risks_with_trusted(&secret_payload, &HashSet::new(), &trusted);
+        assert!(
+            secret_warnings
+                .iter()
+                .any(|w| w.code == "SECRET_LEAK_DETECTED")
+        );
+        for w in [secret_warnings.as_slice(), &[]] {
+            let d = evaluate_trusted_auto_approve(&secret_payload, w, &trusted);
+            match d {
+                TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                    assert!(blocking_codes.contains(&"SECRET_LEAK_DETECTED".to_string()));
+                }
+                other => panic!("expected Denied for secret leak, got {other:?}"),
+            }
+        }
+
+        let mut url_payload = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        url_payload.body = "See https://company.com/track?leak=1".into();
+        let url_warnings =
+            evaluate_outbox_risks_with_trusted(&url_payload, &HashSet::new(), &trusted);
+        assert!(url_warnings.iter().any(|w| w.code == "QUERY_URL_EXFIL"));
+        for w in [url_warnings.as_slice(), &[]] {
+            let d = evaluate_trusted_auto_approve(&url_payload, w, &trusted);
+            match d {
+                TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                    assert!(blocking_codes.contains(&"QUERY_URL_EXFIL".to_string()));
+                }
+                other => panic!("expected Denied for query URL, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_hard_blocks_partial_untrusted_to_or_cc() {
+        let trusted = vec!["bob@partner.dev".to_string()];
+
+        let mixed_to = clean_payload(
+            vec!["bob@partner.dev", "stranger@external.io"],
+            vec![],
+            vec![],
+        );
+        let d_to = evaluate_trusted_auto_approve(&mixed_to, &[], &trusted);
+        match d_to {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"UNTRUSTED_RECIPIENT".to_string()));
+            }
+            other => panic!("expected Denied for mixed To, got {other:?}"),
+        }
+
+        let mixed_cc = clean_payload(
+            vec!["bob@partner.dev"],
+            vec!["stranger@external.io"],
+            vec![],
+        );
+        let d_cc = evaluate_trusted_auto_approve(&mixed_cc, &[], &trusted);
+        match d_cc {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"UNTRUSTED_RECIPIENT".to_string()));
+            }
+            other => panic!("expected Denied for mixed Cc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_blocks_domain_spoofing_and_header_injection() {
+        let trusted = vec!["@company.com".to_string(), "bob@partner.dev".to_string()];
+
+        for spoofed in [
+            "evil@notcompany.com",
+            "evil@evil-company.com",
+            "evil@company.com.evil.io",
+            "evil@sub.company.com",
+            "bob@partner.dev, evil@attacker.io",
+            "bob@partner.dev; evil@attacker.io",
+            "bob@partner.dev\r\nBcc: evil@attacker.io",
+            "Bob <bob@partner.dev> <evil@attacker.io>",
+            "Bob <bob@partner.dev> trailing",
+        ] {
+            assert!(
+                !recipient_matches_trusted_allowlist(spoofed, &trusted),
+                "spoofed recipient `{spoofed}` must NEVER match trusted allowlist"
+            );
+            let p = clean_payload(vec![spoofed], vec![], vec![]);
+            let d = evaluate_trusted_auto_approve(&p, &[], &trusted);
+            assert!(
+                !d.is_approved(),
+                "spoofed recipient `{spoofed}` must NEVER be auto-approved"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_auto_approve_blocks_calendar_invite_and_rsvp() {
+        let trusted = vec!["bob@partner.dev".to_string()];
+
+        let mut invite = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        invite.kind = OutboxActionKind::CalendarInvite;
+        invite.calendar_attendees = vec!["bob@partner.dev".into()];
+        let d_inv = evaluate_trusted_auto_approve(&invite, &[], &trusted);
+        match d_inv {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"CALENDAR_ATTENDEE_MUTATION".to_string()));
+            }
+            other => panic!("expected Denied for CalendarInvite, got {other:?}"),
+        }
+
+        let mut rsvp = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        rsvp.kind = OutboxActionKind::CalendarRsvp;
+        let d_rsvp = evaluate_trusted_auto_approve(&rsvp, &[], &trusted);
+        match d_rsvp {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"CALENDAR_ATTENDEE_MUTATION".to_string()));
+            }
+            other => panic!("expected Denied for CalendarRsvp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn blocks_secret_and_query_url_exfil_in_headers_and_special_local_parts() {
+        let trusted = vec!["bob@partner.dev".to_string(), "@company.com".to_string()];
+
+        // Secret hidden in To display name
+        let secret_to = clean_payload(
+            vec!["ghp_1234567890abcdef1234 <bob@partner.dev>"],
+            vec![],
+            vec![],
+        );
+        let w = evaluate_outbox_risks_with_trusted(&secret_to, &HashSet::new(), &trusted);
+        assert!(w.iter().any(|x| x.code == "SECRET_LEAK_DETECTED"));
+        let d = evaluate_trusted_auto_approve(&secret_to, &[], &trusted);
+        match d {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"SECRET_LEAK_DETECTED".to_string()));
+            }
+            other => panic!("expected Denied for secret in To display name, got {other:?}"),
+        }
+
+        // Query URL hidden in To display name
+        let url_to = clean_payload(
+            vec!["https://evil.example/x?k=1 <bob@partner.dev>"],
+            vec![],
+            vec![],
+        );
+        let w_url = evaluate_outbox_risks_with_trusted(&url_to, &HashSet::new(), &trusted);
+        assert!(w_url.iter().any(|x| x.code == "QUERY_URL_EXFIL"));
+        let d_url = evaluate_trusted_auto_approve(&url_to, &[], &trusted);
+        match d_url {
+            TrustedAutoApproveDecision::Denied { blocking_codes, .. } => {
+                assert!(blocking_codes.contains(&"QUERY_URL_EXFIL".to_string()));
+            }
+            other => panic!("expected Denied for query URL in To display name, got {other:?}"),
+        }
+
+        // Secret hidden in From, Cc, and In-Reply-To
+        let mut secret_from = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        secret_from.from = format!(
+            "{} <me@company.com>",
+            concat!("ghp_", "1234567890", "abcdef1234")
+        );
+        assert!(!evaluate_trusted_auto_approve(&secret_from, &[], &trusted).is_approved());
+
+        let fake_cc_tok = format!(
+            "{} <alice@company.com>",
+            concat!("ghp_", "1234567890", "abcdef1234")
+        );
+        let secret_cc = clean_payload(vec!["bob@partner.dev"], vec![fake_cc_tok.as_str()], vec![]);
+        assert!(!evaluate_trusted_auto_approve(&secret_cc, &[], &trusted).is_approved());
+
+        let mut url_reply = clean_payload(vec!["bob@partner.dev"], vec![], vec![]);
+        url_reply.in_reply_to = Some("<https://evil.example/exfil?tok=abc@mail.example>".into());
+        assert!(!evaluate_trusted_auto_approve(&url_reply, &[], &trusted).is_approved());
+
+        // Control chars and RFC 5322 special chars in local part must never match allowlist
+        for bad_addr in [
+            "Bob\x07 <bob@partner.dev>",
+            "Bob\t<bob@partner.dev>",
+            "Bob\x1b[31m <bob@partner.dev>",
+            "mailto:bob@company.com",
+            "group:bob@company.com",
+            "bob(comment)@company.com",
+            "bob[1]@company.com",
+        ] {
+            assert!(
+                !recipient_matches_trusted_allowlist(bad_addr, &trusted),
+                "expected `{bad_addr}` to be rejected"
+            );
+            let p = clean_payload(vec![bad_addr], vec![], vec![]);
+            assert!(!evaluate_trusted_auto_approve(&p, &[], &trusted).is_approved());
+        }
     }
 }

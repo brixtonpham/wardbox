@@ -26,9 +26,13 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use uuid::Uuid;
 
 use crate::calendar::{CalendarEvent, parse_ics};
+pub use crate::calendar::{
+    extract_microsoft_graph_next_link, parse_apple_calendar_json, parse_microsoft_graph_events,
+};
 use crate::config::{
     AccountConfig, CircuitBreakerConfig, DEFAULT_GOOGLE_OAUTH_TOKEN_URL, ProviderPreset,
-    should_bypass_proxy, validate_proxy_url,
+    is_loopback_host, microsoft_oauth_authorize_url, normalize_and_validate_calendar_url,
+    should_bypass_proxy, validate_calendar_feed_url, validate_proxy_url,
 };
 use crate::sanitize::{
     html_escape, parse_and_sanitize_eml, sanitize_html, sanitize_untrusted_text,
@@ -294,12 +298,107 @@ impl SyncGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpRedirectPolicyMode {
+    Default,
+    CalendarFeed,
+    SameOriginCalendar,
+}
+
+fn url_is_loopback(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host)
+}
+
+fn url_origin_key(url: &reqwest::Url) -> (String, String, Option<u16>) {
+    let scheme = url.scheme().to_ascii_lowercase();
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let port = url.port_or_known_default();
+    (scheme, host, port)
+}
+
+pub(crate) fn validate_calendar_redirect_hop(
+    previous: &[reqwest::Url],
+    next: &reqwest::Url,
+    same_origin_only: bool,
+) -> Result<()> {
+    if previous.len() >= 5 {
+        bail!("calendar request exceeded 5 redirects");
+    }
+    validate_calendar_feed_url(next.as_str())
+        .map_err(|err| anyhow!("blocked calendar redirect: {err}"))?;
+
+    for prev in previous {
+        if prev.scheme().eq_ignore_ascii_case("https")
+            && !next.scheme().eq_ignore_ascii_case("https")
+        {
+            bail!("blocked calendar redirect: HTTPS-to-HTTP downgrade from `{prev}` to `{next}`");
+        }
+        if !url_is_loopback(prev) && url_is_loopback(next) {
+            bail!("blocked calendar redirect: remote-to-loopback pivot from `{prev}` to `{next}`");
+        }
+    }
+
+    if same_origin_only
+        && let Some(origin) = previous.first()
+        && url_origin_key(origin) != url_origin_key(next)
+    {
+        bail!("blocked cross-origin calendar redirect from `{origin}` to `{next}`");
+    }
+
+    Ok(())
+}
+
 /// Builds a `reqwest::Client` configured with optional per-account `socks5h://`/`socks5://`/`http://`
 /// proxy while ALWAYS bypassing loopback (`127.0.0.1`, `localhost`, `::1`) for OAuth callbacks.
 pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    build_http_client_inner(proxy_url, HttpRedirectPolicyMode::Default)
+}
+
+/// Same proxy + loopback bypass behavior as `build_http_client`, plus a custom redirect policy
+/// (max 5 hops) that validates every redirect target through `validate_calendar_feed_url`,
+/// blocks `https -> http` downgrades, and blocks non-loopback -> loopback pivots.
+pub fn build_calendar_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    build_http_client_inner(proxy_url, HttpRedirectPolicyMode::CalendarFeed)
+}
+
+/// Same SSRF-hardened calendar client as `build_calendar_http_client`, plus strict same-origin
+/// redirect pinning (`scheme`, `host`, and `port` must match the initial request URL) for
+/// authenticated Microsoft Graph and CalDAV sync.
+pub fn build_same_origin_calendar_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
+    build_http_client_inner(proxy_url, HttpRedirectPolicyMode::SameOriginCalendar)
+}
+
+fn build_http_client_inner(
+    proxy_url: Option<&str>,
+    redirect_mode: HttpRedirectPolicyMode,
+) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("wardbox/{}", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(30));
+
+    match redirect_mode {
+        HttpRedirectPolicyMode::Default => {}
+        HttpRedirectPolicyMode::CalendarFeed | HttpRedirectPolicyMode::SameOriginCalendar => {
+            let same_origin_only = redirect_mode == HttpRedirectPolicyMode::SameOriginCalendar;
+            builder = builder.redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if let Err(err) = validate_calendar_redirect_hop(
+                    attempt.previous(),
+                    attempt.url(),
+                    same_origin_only,
+                ) {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        err.to_string(),
+                    ));
+                }
+                attempt.follow()
+            }));
+        }
+    }
 
     if let Some(raw_proxy) = proxy_url {
         validate_proxy_url(raw_proxy)?;
@@ -311,6 +410,64 @@ pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
     }
 
     builder.build().context("failed to build HTTP client")
+}
+
+/// Streams an HTTP response body chunk-by-chunk, enforcing `SyncBudgetGuard` on every chunk
+/// so chunked responses without `Content-Length` cannot exhaust memory before hitting the budget.
+async fn read_response_text_with_budget(
+    mut resp: reqwest::Response,
+    guard: &mut SyncBudgetGuard,
+    context_label: &str,
+) -> Result<String> {
+    if let Some(cl) = resp.content_length()
+        && guard.used_bytes.saturating_add(cl) > guard.daily_cap_bytes
+    {
+        return Err(anyhow!(
+            SyncError::BudgetExceeded {
+                used_mb: guard.used_bytes.saturating_add(cl) / (1024 * 1024),
+                cap_mb: guard.daily_cap_bytes / (1024 * 1024),
+            }
+            .to_string()
+        ));
+    }
+
+    let initial_cap = resp
+        .content_length()
+        .map(|cl| cl.min(64 * 1024) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .with_context(|| format!("failed reading {context_label} response body"))?
+    {
+        guard
+            .record_bytes(chunk.len() as u64)
+            .map_err(|e| anyhow!(e.to_string()))?;
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Reads at most `max_bytes` from an HTTP error response body for diagnostics without risking OOM.
+async fn read_error_snippet(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while buf.len() < max_bytes {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = max_bytes - buf.len();
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if take < chunk.len() {
+                    break;
+                }
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 /// Fetches a JMAP Session resource (`RFC 8620`) over the per-account proxied HTTP client.
@@ -336,13 +493,69 @@ pub async fn fetch_jmap_session(
         .context("failed to parse JMAP session JSON")
 }
 
-/// Executes a CalDAV `PROPFIND` (Depth: 1) over the per-account proxied HTTP client.
+/// Authentication mode for CalDAV requests (Basic app-password or OAuth2 Bearer token).
+#[derive(Clone, Copy)]
+pub enum CalDavAuth<'a> {
+    Basic {
+        username: &'a str,
+        password: &'a SecretString,
+    },
+    Bearer(&'a SecretString),
+}
+
+impl fmt::Debug for CalDavAuth<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Basic { username, .. } => f
+                .debug_struct("CalDavAuth::Basic")
+                .field("username", username)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::Bearer(_) => f
+                .debug_tuple("CalDavAuth::Bearer")
+                .field(&"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+fn apply_caldav_auth(
+    req: reqwest::RequestBuilder,
+    auth: CalDavAuth<'_>,
+) -> reqwest::RequestBuilder {
+    match auth {
+        CalDavAuth::Basic { username, password } => {
+            req.basic_auth(username, Some(password.expose_secret()))
+        }
+        CalDavAuth::Bearer(token) => req.bearer_auth(token.expose_secret()),
+    }
+}
+
+/// Executes a CalDAV `PROPFIND` (Depth: 1) over the per-account proxied HTTP client using Basic auth.
 pub async fn caldav_propfind(
     client: &reqwest::Client,
     caldav_url: &str,
     username: &str,
     password: &SecretString,
+    guard: &mut SyncBudgetGuard,
 ) -> Result<String> {
+    caldav_propfind_with_auth(
+        client,
+        caldav_url,
+        CalDavAuth::Basic { username, password },
+        guard,
+    )
+    .await
+}
+
+/// Executes a CalDAV `PROPFIND` (Depth: 1) with either Basic or OAuth2 Bearer authentication.
+pub async fn caldav_propfind_with_auth(
+    client: &reqwest::Client,
+    caldav_url: &str,
+    auth: CalDavAuth<'_>,
+    guard: &mut SyncBudgetGuard,
+) -> Result<String> {
+    let normalized = normalize_and_validate_calendar_url(caldav_url)?;
     let method = reqwest::Method::from_bytes(b"PROPFIND")?;
     let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
@@ -360,23 +573,20 @@ pub async fn caldav_propfind(
         HeaderValue::from_static("application/xml; charset=utf-8"),
     );
 
-    let resp = client
-        .request(method, caldav_url)
-        .basic_auth(username, Some(password.expose_secret()))
+    let resp = apply_caldav_auth(client.request(method, &normalized), auth)
         .headers(headers)
         .body(body)
         .send()
         .await
-        .with_context(|| format!("CalDAV PROPFIND to `{caldav_url}` failed"))?;
+        .with_context(|| format!("CalDAV PROPFIND to `{normalized}` failed"))?;
     if !resp.status().is_success() && resp.status().as_u16() != 207 {
         bail!("CalDAV PROPFIND returned HTTP {}", resp.status());
     }
-    resp.text()
-        .await
-        .context("failed reading CalDAV PROPFIND body")
+    read_response_text_with_budget(resp, guard, "CalDAV PROPFIND").await
 }
 
-/// Executes a CalDAV `REPORT` (`calendar-query`) and parses embedded `.ics` `calendar-data` blocks.
+/// Executes a CalDAV `REPORT` (`calendar-query`) using Basic auth and parses embedded `.ics` blocks.
+#[allow(clippy::too_many_arguments)]
 pub async fn caldav_report_vevents(
     client: &reqwest::Client,
     caldav_url: &str,
@@ -385,7 +595,35 @@ pub async fn caldav_report_vevents(
     password: &SecretString,
     start_utc: DateTime<Utc>,
     end_utc: DateTime<Utc>,
+    guard: &mut SyncBudgetGuard,
 ) -> Result<Vec<CalendarEvent>> {
+    caldav_report_vevents_with_auth(
+        client,
+        caldav_url,
+        calendar_id,
+        Some(username),
+        CalDavAuth::Basic { username, password },
+        start_utc,
+        end_utc,
+        guard,
+    )
+    .await
+}
+
+/// Executes a CalDAV `REPORT` (`calendar-query`) with Basic or OAuth2 Bearer auth and parses
+/// embedded `.ics` `calendar-data` blocks.
+#[allow(clippy::too_many_arguments)]
+pub async fn caldav_report_vevents_with_auth(
+    client: &reqwest::Client,
+    caldav_url: &str,
+    calendar_id: &str,
+    owner_email: Option<&str>,
+    auth: CalDavAuth<'_>,
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+    guard: &mut SyncBudgetGuard,
+) -> Result<Vec<CalendarEvent>> {
+    let normalized = normalize_and_validate_calendar_url(caldav_url)?;
     let method = reqwest::Method::from_bytes(b"REPORT")?;
     let start_s = start_utc.format("%Y%m%dT%H%M%SZ");
     let end_s = end_utc.format("%Y%m%dT%H%M%SZ");
@@ -411,19 +649,75 @@ pub async fn caldav_report_vevents(
     );
     let _ = AUTHORIZATION;
 
-    let resp = client
-        .request(method, caldav_url)
-        .basic_auth(username, Some(password.expose_secret()))
+    let resp = apply_caldav_auth(client.request(method, &normalized), auth)
         .headers(headers)
         .body(body)
         .send()
         .await
-        .with_context(|| format!("CalDAV REPORT to `{caldav_url}` failed"))?;
+        .with_context(|| format!("CalDAV REPORT to `{normalized}` failed"))?;
     if !resp.status().is_success() && resp.status().as_u16() != 207 {
         bail!("CalDAV REPORT returned HTTP {}", resp.status());
     }
-    let xml = resp.text().await?;
-    extract_events_from_caldav_xml(&xml, calendar_id, Some(username))
+    let xml = read_response_text_with_budget(resp, guard, "CalDAV REPORT").await?;
+    extract_events_from_caldav_xml(&xml, calendar_id, owner_email)
+}
+
+/// Single-pass XML entity decoder for CalDAV `<calendar-data>` text nodes.
+/// Decodes standard XML named entities (`&lt;`, `&gt;`, `&amp;`, `&quot;`, `&apos;`) and
+/// numeric character references (`&#13;`, `&#xD;`, `&#x0D;`, `&#10;`, `&#xA;`, etc.) without
+/// double-decoding `&amp;#13;`.
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        let Some(semi_idx) = after_amp.find(';') else {
+            out.push('&');
+            rest = after_amp;
+            continue;
+        };
+        let entity = &after_amp[..semi_idx];
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                let hex = &entity[2..];
+                if !hex.is_empty() && hex.len() <= 8 {
+                    u32::from_str_radix(hex, 16)
+                        .ok()
+                        .filter(|&cp| cp != 0)
+                        .and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+            _ if entity.starts_with('#') => {
+                let dec = &entity[1..];
+                if !dec.is_empty() && dec.len() <= 10 {
+                    dec.parse::<u32>()
+                        .ok()
+                        .filter(|&cp| cp != 0)
+                        .and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &after_amp[semi_idx + 1..];
+        } else {
+            out.push('&');
+            rest = after_amp;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Extracts `BEGIN:VCALENDAR ... END:VCALENDAR` payloads from a CalDAV multistatus XML response.
@@ -435,15 +729,17 @@ pub fn extract_events_from_caldav_xml(
     let mut events = Vec::new();
     let mut cursor = xml;
     while let Some(start) = cursor.find("BEGIN:VCALENDAR") {
+        let in_cdata = cursor[..start].trim_end().ends_with("<![CDATA[");
         let slice = &cursor[start..];
         let Some(end_rel) = slice.find("END:VCALENDAR") else {
             break;
         };
         let end = end_rel + "END:VCALENDAR".len();
-        let ics_raw = slice[..end]
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&amp;", "&");
+        let ics_raw = if in_cdata {
+            slice[..end].to_string()
+        } else {
+            decode_xml_entities(&slice[..end])
+        };
         events.extend(parse_ics(&ics_raw, calendar_id, owner_email)?);
         cursor = &slice[end..];
     }
@@ -567,6 +863,9 @@ pub const DEFAULT_GOOGLE_OAUTH_SCOPES: &[&str] = &[
     "https://mail.google.com/",
     "https://www.googleapis.com/auth/calendar",
 ];
+pub const DEFAULT_MICROSOFT_OAUTH_AUTH_URL_TEMPLATE: &str =
+    "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize";
+pub const DEFAULT_MICROSOFT_OAUTH_SCOPES: &[&str] = &["Calendars.ReadWrite", "offline_access"];
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct OAuthTokens {
@@ -693,6 +992,49 @@ pub fn build_google_oauth_authorize_url_with_scopes(
     )
 }
 
+/// Builds a Microsoft Entra ID BYO OAuth 2.0 authorization URL with PKCE S256 and tenant validation.
+pub fn build_microsoft_oauth_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+    tenant: &str,
+    scopes: &[&str],
+) -> Result<String> {
+    let base_url = microsoft_oauth_authorize_url(tenant)?;
+    Ok(build_microsoft_oauth_authorize_url_with_base(
+        &base_url,
+        client_id,
+        redirect_uri,
+        state,
+        code_challenge,
+        scopes,
+    ))
+}
+
+fn build_microsoft_oauth_authorize_url_with_base(
+    base_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+    scopes: &[&str],
+) -> String {
+    let scope_str = if scopes.is_empty() {
+        DEFAULT_MICROSOFT_OAUTH_SCOPES.join(" ")
+    } else {
+        scopes.join(" ")
+    };
+    format!(
+        "{base_url}?client_id={}&redirect_uri={}&response_type=code&response_mode=query&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        percent_encode_query(client_id),
+        percent_encode_query(redirect_uri),
+        percent_encode_query(&scope_str),
+        percent_encode_query(state),
+        percent_encode_query(code_challenge),
+    )
+}
+
 /// Encodes the SASL `XOAUTH2` client response (`user=<email>\x01auth=Bearer <token>\x01\x01`).
 pub fn build_xoauth2_initial_response(email: &str, access_token: &str) -> String {
     let payload = format!("user={email}\x01auth=Bearer {access_token}\x01\x01");
@@ -707,18 +1049,45 @@ pub async fn exchange_oauth_refresh_token(
     token_url: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<OAuthTokens> {
+    exchange_oauth_refresh_token_with_optional_secret(
+        client_id,
+        Some(client_secret),
+        refresh_token,
+        None,
+        token_url,
+        proxy_url,
+    )
+    .await
+}
+
+/// Exchanges an OAuth2 refresh token with optional `client_secret` (omitted for public PKCE
+/// clients such as Microsoft Entra Desktop apps) and optional `scope`.
+pub async fn exchange_oauth_refresh_token_with_optional_secret(
+    client_id: &str,
+    client_secret: Option<&str>,
+    refresh_token: &str,
+    scope: Option<&str>,
+    token_url: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<OAuthTokens> {
     let endpoint = token_url
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_GOOGLE_OAUTH_TOKEN_URL);
     let client = build_http_client(proxy_url)?;
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "refresh_token"),
+        ("client_id", client_id),
+        ("refresh_token", refresh_token),
+    ];
+    if let Some(secret) = client_secret.filter(|s| !s.trim().is_empty()) {
+        form.push(("client_secret", secret));
+    }
+    if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+        form.push(("scope", sc));
+    }
     let resp = client
         .post(endpoint)
-        .form(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", client_id),
-            ("client_secret", client_secret),
-            ("refresh_token", refresh_token),
-        ])
+        .form(&form)
         .send()
         .await
         .with_context(|| format!("OAuth2 refresh token request to `{endpoint}` failed"))?;
@@ -745,20 +1114,52 @@ pub async fn exchange_oauth_authorization_code(
     token_url: Option<&str>,
     proxy_url: Option<&str>,
 ) -> Result<OAuthTokens> {
+    exchange_oauth_authorization_code_with_optional_secret(
+        client_id,
+        Some(client_secret),
+        code,
+        code_verifier,
+        redirect_uri,
+        None,
+        token_url,
+        proxy_url,
+    )
+    .await
+}
+
+/// Exchanges an OAuth2 authorization code (with PKCE `code_verifier`) where `client_secret`
+/// and `scope` are optional (supporting both confidential Google Desktop and public Entra PKCE clients).
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_oauth_authorization_code_with_optional_secret(
+    client_id: &str,
+    client_secret: Option<&str>,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    scope: Option<&str>,
+    token_url: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<OAuthTokens> {
     let endpoint = token_url
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_GOOGLE_OAUTH_TOKEN_URL);
     let client = build_http_client(proxy_url)?;
+    let mut form: Vec<(&str, &str)> = vec![
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("code_verifier", code_verifier),
+        ("redirect_uri", redirect_uri),
+    ];
+    if let Some(secret) = client_secret.filter(|s| !s.trim().is_empty()) {
+        form.push(("client_secret", secret));
+    }
+    if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+        form.push(("scope", sc));
+    }
     let resp = client
         .post(endpoint)
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", client_id),
-            ("client_secret", client_secret),
-            ("code", code),
-            ("code_verifier", code_verifier),
-            ("redirect_uri", redirect_uri),
-        ])
+        .form(&form)
         .send()
         .await
         .with_context(|| format!("OAuth2 code exchange request to `{endpoint}` failed"))?;
@@ -773,6 +1174,33 @@ pub async fn exchange_oauth_authorization_code(
         bail!("OAuth2 token endpoint `{endpoint}` returned empty access_token");
     }
     Ok(tokens)
+}
+
+/// Resolves a short-lived OAuth2 bearer access token for an account when either
+/// `oauth_refresh_token_ref` (exchanged at `account.resolved_oauth_token_url()`)
+/// or `oauth_access_token_ref` (resolved directly) is configured.
+pub async fn resolve_account_oauth_bearer(
+    account: &AccountConfig,
+    fnox_config: Option<&Path>,
+    scope: Option<&str>,
+) -> Result<Option<SecretString>> {
+    if let Some(creds) = account.resolve_oauth_creds_optional_secret(fnox_config)? {
+        let token_url = account.resolved_oauth_token_url()?;
+        let tokens = exchange_oauth_refresh_token_with_optional_secret(
+            creds.client_id.expose_secret(),
+            creds
+                .client_secret
+                .as_ref()
+                .map(ExposeSecret::expose_secret),
+            creds.refresh_token.expose_secret(),
+            scope,
+            Some(&token_url),
+            account.proxy_url.as_deref(),
+        )
+        .await?;
+        return Ok(Some(SecretString::from(tokens.access_token)));
+    }
+    account.resolve_oauth_access_token_with_fnox_config(fnox_config)
 }
 
 /// Runs a BYO Google OAuth 2.0 loopback PKCE authorization flow on `127.0.0.1:0`,
@@ -847,6 +1275,144 @@ pub async fn run_google_oauth_loopback_with_token_url(
         &verifier,
         &redirect_uri,
         token_url,
+        proxy_url,
+    )
+    .await
+}
+
+/// Runs a BYO Microsoft Entra ID OAuth 2.0 loopback PKCE authorization flow on `127.0.0.1:0`.
+pub async fn run_microsoft_oauth_loopback(
+    client_id: &str,
+    client_secret: Option<&str>,
+    tenant: &str,
+    scopes: &[&str],
+    open_browser: bool,
+) -> Result<OAuthTokens> {
+    run_microsoft_oauth_loopback_with_urls(
+        client_id,
+        client_secret,
+        tenant,
+        scopes,
+        open_browser,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Same as `run_microsoft_oauth_loopback`, with configurable auth/token URL overrides and proxy.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_microsoft_oauth_loopback_with_urls(
+    client_id: &str,
+    client_secret: Option<&str>,
+    tenant: &str,
+    scopes: &[&str],
+    open_browser: bool,
+    auth_url_override: Option<&str>,
+    token_url_override: Option<&str>,
+    proxy_url: Option<&str>,
+) -> Result<OAuthTokens> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("failed binding loopback OAuth callback listener on 127.0.0.1:0")?;
+    run_microsoft_oauth_loopback_on_listener(
+        listener,
+        client_id,
+        client_secret,
+        tenant,
+        scopes,
+        open_browser,
+        auth_url_override,
+        token_url_override,
+        proxy_url,
+        None,
+    )
+    .await
+}
+
+/// Drives the Microsoft Entra ID OAuth 2.0 loopback PKCE flow on an already-bound `TcpListener`
+/// (used by both production loopback CLI and deterministic integration tests).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_microsoft_oauth_loopback_on_listener(
+    listener: TcpListener,
+    client_id: &str,
+    client_secret: Option<&str>,
+    tenant: &str,
+    scopes: &[&str],
+    open_browser: bool,
+    auth_url_override: Option<&str>,
+    token_url_override: Option<&str>,
+    proxy_url: Option<&str>,
+    auth_url_tx: Option<tokio::sync::oneshot::Sender<String>>,
+) -> Result<OAuthTokens> {
+    let local_addr = listener.local_addr()?;
+    let redirect_uri = format!("http://127.0.0.1:{}/callback", local_addr.port());
+    let state = Uuid::new_v4().to_string();
+    let (verifier, challenge) = generate_pkce_verifier_and_challenge();
+    let auth_url = match auth_url_override.filter(|s| !s.trim().is_empty()) {
+        Some(base) => build_microsoft_oauth_authorize_url_with_base(
+            base,
+            client_id,
+            &redirect_uri,
+            &state,
+            &challenge,
+            scopes,
+        ),
+        None => build_microsoft_oauth_authorize_url(
+            client_id,
+            &redirect_uri,
+            &state,
+            &challenge,
+            tenant,
+            scopes,
+        )?,
+    };
+
+    if let Some(tx) = auth_url_tx {
+        let _ = tx.send(auth_url.clone());
+    }
+
+    eprintln!("Open this URL in your browser to authorize your BYO Microsoft Entra client:");
+    eprintln!("  {auth_url}");
+    eprintln!("Listening for loopback callback on {redirect_uri} ...");
+
+    if open_browser {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&auth_url).spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&auth_url)
+                .spawn();
+        }
+    }
+
+    let (code, returned_state) = accept_oauth_loopback_callback(&listener).await?;
+    if returned_state != state {
+        bail!("OAuth2 loopback callback state mismatch (possible CSRF); aborting token exchange");
+    }
+
+    let resolved_token_url = match token_url_override.filter(|s| !s.trim().is_empty()) {
+        Some(u) => u.to_string(),
+        None => crate::config::microsoft_oauth_token_url(tenant)?,
+    };
+    let scope_str = if scopes.is_empty() {
+        DEFAULT_MICROSOFT_OAUTH_SCOPES.join(" ")
+    } else {
+        scopes.join(" ")
+    };
+
+    exchange_oauth_authorization_code_with_optional_secret(
+        client_id,
+        client_secret,
+        &code,
+        &verifier,
+        &redirect_uri,
+        Some(&scope_str),
+        Some(&resolved_token_url),
         proxy_url,
     )
     .await
@@ -977,6 +1543,8 @@ pub struct SyncReport {
     pub alerts_caught: usize,
     pub bytes_transferred: u64,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub calendar_sources: Vec<String>,
 }
 
 enum ImapStream {
@@ -1710,42 +2278,573 @@ pub async fn sync_jmap_account(
     Ok(report)
 }
 
+/// Fetches and parses a read-only `.ics` / `webcal://` calendar subscription URL with
+/// SSRF hygiene, per-hop redirect validation, and `SyncBudgetGuard` byte enforcement.
+pub async fn fetch_ics_feed(
+    client: &reqwest::Client,
+    feed_url: &str,
+    calendar_id: &str,
+    owner_email: Option<&str>,
+    guard: &mut SyncBudgetGuard,
+) -> Result<Vec<CalendarEvent>> {
+    let normalized = normalize_and_validate_calendar_url(feed_url)?;
+    let resp = client
+        .get(&normalized)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/calendar, text/plain;q=0.9, */*;q=0.1",
+        )
+        .send()
+        .await
+        .with_context(|| format!("ICS feed request to `{normalized}` failed"))?;
+    if !resp.status().is_success() {
+        bail!("ICS feed `{normalized}` returned HTTP {}", resp.status());
+    }
+    let body =
+        read_response_text_with_budget(resp, guard, &format!("ICS feed `{normalized}`")).await?;
+    parse_ics(&body, calendar_id, owner_email)
+}
+
+/// Syncs a single `.ics` / `webcal://` subscription URL directly into Turso `Store`.
+pub async fn sync_ics_feed_url(
+    store: &Store,
+    feed_url: &str,
+    calendar_id: &str,
+    owner_email: Option<&str>,
+    proxy_url: Option<&str>,
+    daily_sync_mb: u64,
+    breaker: CircuitBreakerConfig,
+) -> Result<SyncReport> {
+    let client = build_calendar_http_client(proxy_url)?;
+    let mut guard = SyncBudgetGuard::new(daily_sync_mb, breaker);
+    let events = fetch_ics_feed(&client, feed_url, calendar_id, owner_email, &mut guard).await?;
+    let mut report = SyncReport {
+        account_id: calendar_id.to_string(),
+        calendar_sources: vec!["ics".to_string()],
+        ..SyncReport::default()
+    };
+    for ev in events {
+        report.alerts_caught += ev.alerts.len();
+        store.upsert_calendar_event(&ev).await?;
+        report.events_synced += 1;
+    }
+    report.bytes_transferred = guard.used_bytes;
+    Ok(report)
+}
+
+/// Syncs all configured `ics_urls` on an account into Turso `Store`.
+pub async fn sync_ics_feeds_account(
+    store: &Store,
+    account: &AccountConfig,
+    opts: &SyncOptions,
+) -> Result<SyncReport> {
+    let _ = opts;
+    account.validate()?;
+    if account.ics_urls.is_empty() {
+        bail!("account `{}` has no ics_urls configured", account.id);
+    }
+    let client = build_calendar_http_client(account.proxy_url.as_deref())?;
+    let mut guard = SyncBudgetGuard::new(account.daily_sync_mb, account.circuit_breaker.clone());
+    let mut report = SyncReport {
+        account_id: account.id.clone(),
+        calendar_sources: vec!["ics".to_string()],
+        ..SyncReport::default()
+    };
+    for feed_url in &account.ics_urls {
+        let events = fetch_ics_feed(
+            &client,
+            feed_url,
+            &account.id,
+            Some(&account.email),
+            &mut guard,
+        )
+        .await?;
+        for ev in events {
+            report.alerts_caught += ev.alerts.len();
+            store.upsert_calendar_event(&ev).await?;
+            report.events_synced += 1;
+        }
+    }
+    report.bytes_transferred = guard.used_bytes;
+    Ok(report)
+}
+
+/// Fetches Microsoft Graph `/me/calendarView` pages with OAuth2 Bearer auth, `@odata.nextLink`
+/// pagination (up to 20 pages with same-host/port SSRF guard), and `SyncBudgetGuard` enforcement.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_microsoft_graph_calendar_view(
+    client: &reqwest::Client,
+    graph_url: &str,
+    bearer_token: &SecretString,
+    start_utc: DateTime<Utc>,
+    end_utc: DateTime<Utc>,
+    calendar_id: &str,
+    owner_email: Option<&str>,
+    guard: &mut SyncBudgetGuard,
+) -> Result<Vec<CalendarEvent>> {
+    const MAX_GRAPH_PAGES: usize = 20;
+
+    let normalized = normalize_and_validate_calendar_url(graph_url)?;
+    let mut initial_url = reqwest::Url::parse(&normalized)
+        .with_context(|| format!("invalid Microsoft Graph URL `{normalized}`"))?;
+    let base_scheme = initial_url.scheme().to_ascii_lowercase();
+    let base_host = initial_url.host_str().map(str::to_ascii_lowercase);
+    let base_port = initial_url.port_or_known_default();
+    {
+        let mut pairs = initial_url.query_pairs_mut();
+        pairs.append_pair("startDateTime", &start_utc.to_rfc3339());
+        pairs.append_pair("endDateTime", &end_utc.to_rfc3339());
+        pairs.append_pair("$top", "100");
+    }
+
+    let mut current_url = initial_url.to_string();
+    let mut all_events = Vec::new();
+
+    for _page in 0..MAX_GRAPH_PAGES {
+        let resp = client
+            .get(&current_url)
+            .bearer_auth(bearer_token.expose_secret())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .with_context(|| {
+                format!("Microsoft Graph calendarView request to `{current_url}` failed")
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = read_error_snippet(resp, 4096).await;
+            bail!("Microsoft Graph calendarView returned HTTP {status}: {err_body}");
+        }
+        let body =
+            read_response_text_with_budget(resp, guard, "Microsoft Graph calendarView").await?;
+
+        let page_events = parse_microsoft_graph_events(&body, calendar_id, owner_email)?;
+        all_events.extend(page_events);
+
+        let Some(next_link) = extract_microsoft_graph_next_link(&body) else {
+            break;
+        };
+        let validated_next = normalize_and_validate_calendar_url(&next_link)
+            .context("invalid Microsoft Graph @odata.nextLink URL")?;
+        let next_parsed = reqwest::Url::parse(&validated_next)?;
+        let next_scheme = next_parsed.scheme().to_ascii_lowercase();
+        let next_host = next_parsed.host_str().map(str::to_ascii_lowercase);
+        let next_port = next_parsed.port_or_known_default();
+        if next_scheme != base_scheme || next_host != base_host || next_port != base_port {
+            bail!(
+                "refusing cross-origin or scheme-changed Microsoft Graph @odata.nextLink `{next_scheme}://{}` (expected `{base_scheme}://{}`)",
+                next_host.as_deref().unwrap_or(""),
+                base_host.as_deref().unwrap_or("")
+            );
+        }
+        current_url = validated_next;
+    }
+
+    Ok(all_events)
+}
+
+/// Syncs Microsoft 365 / Outlook calendar events via Microsoft Graph `/me/calendarView`.
+pub async fn sync_microsoft_graph_calendar(
+    store: &Store,
+    account: &AccountConfig,
+    opts: &SyncOptions,
+) -> Result<SyncReport> {
+    account.validate()?;
+    let graph_url = account.effective_microsoft_graph_url().ok_or_else(|| {
+        anyhow!(
+            "account `{}` has no microsoft_graph_url configured",
+            account.id
+        )
+    })?;
+    let bearer = resolve_account_oauth_bearer(
+        account,
+        opts.fnox_config.as_deref(),
+        Some("Calendars.ReadWrite offline_access"),
+    )
+    .await?
+    .ok_or_else(|| {
+        anyhow!(
+            "account `{}` requires oauth_refresh_token_ref or oauth_access_token_ref for Microsoft Graph calendar sync",
+            account.id
+        )
+    })?;
+
+    let client = build_same_origin_calendar_http_client(account.proxy_url.as_deref())?;
+    let mut guard = SyncBudgetGuard::new(account.daily_sync_mb, account.circuit_breaker.clone());
+    let now = Utc::now();
+    let start_utc = now - Duration::days(opts.calendar_days_back.max(1));
+    let end_utc = now + Duration::days(opts.calendar_days_ahead.max(1));
+
+    let events = fetch_microsoft_graph_calendar_view(
+        &client,
+        graph_url,
+        &bearer,
+        start_utc,
+        end_utc,
+        &account.id,
+        Some(&account.email),
+        &mut guard,
+    )
+    .await?;
+
+    let mut report = SyncReport {
+        account_id: account.id.clone(),
+        calendar_sources: vec!["microsoft-graph".to_string()],
+        ..SyncReport::default()
+    };
+    for ev in events {
+        report.alerts_caught += ev.alerts.len();
+        store.upsert_calendar_event(&ev).await?;
+        report.events_synced += 1;
+    }
+    report.bytes_transferred = guard.used_bytes;
+    Ok(report)
+}
+
+/// Pure JXA script passed via `osascript -l JavaScript -e <script> <start_rfc3339> <end_rfc3339>`.
+/// Date bounds arrive strictly in `argv` (never interpolated into JavaScript source).
+pub const APPLE_CALENDAR_JXA_SCRIPT: &str = r#"function run(argv) {
+  var startMs = Date.parse(argv[0]);
+  var endMs = Date.parse(argv[1]);
+  var startDate = new Date(startMs);
+  var endDate = new Date(endMs);
+  var app = Application("Calendar");
+  var out = [];
+  var cals = app.calendars();
+  for (var i = 0; i < cals.length; i++) {
+    var cal = cals[i];
+    var calName = "";
+    try { calName = String(cal.name() || ""); } catch (e) {}
+    var evs = [];
+    try {
+      evs = cal.events.whose({
+        _and: [
+          { startDate: { _greaterThanEquals: startDate } },
+          { startDate: { _lessThanEquals: endDate } }
+        ]
+      })();
+    } catch (e) {
+      try { evs = cal.events(); } catch (e2) { evs = []; }
+    }
+    for (var j = 0; j < evs.length; j++) {
+      var ev = evs[j];
+      try {
+        var s = ev.startDate();
+        if (!s) continue;
+        var e = null;
+        try { e = ev.endDate(); } catch (_) {}
+        var sMs = s.getTime();
+        var eMs = e ? e.getTime() : sMs + 3600000;
+        if (eMs < startMs || sMs > endMs) continue;
+        var uid = "";
+        try { uid = String(ev.uid() || ""); } catch (_) {}
+        var summary = "";
+        try { summary = String(ev.summary() || ""); } catch (_) {}
+        var desc = "";
+        try { desc = String(ev.description() || ""); } catch (_) {}
+        var loc = "";
+        try { loc = String(ev.location() || ""); } catch (_) {}
+        var url = "";
+        try { url = String(ev.url() || ""); } catch (_) {}
+        var status = "";
+        try { status = String(ev.status() || ""); } catch (_) {}
+        var rec = "";
+        try { rec = String(ev.recurrence() || ""); } catch (_) {}
+        var org = "";
+        try {
+          if (typeof ev.organizer === "function") {
+            var rawOrg = ev.organizer();
+            if (rawOrg) {
+              if (typeof rawOrg.email === "function") { org = String(rawOrg.email() || ""); }
+              else { org = String(rawOrg || ""); }
+            }
+          }
+        } catch (_) {}
+        var atts = [];
+        try {
+          var rawAtts = ev.attendees();
+          for (var k = 0; k < rawAtts.length; k++) {
+            var a = rawAtts[k];
+            var aName = "";
+            var aEmail = "";
+            var aStatus = "";
+            try { aName = String(a.displayName() || ""); } catch (_) {}
+            try { aEmail = String(a.email() || ""); } catch (_) {}
+            try { aStatus = String(a.participationStatus() || ""); } catch (_) {}
+            atts.push({ name: aName, email: aEmail, status: aStatus });
+          }
+        } catch (_) {}
+        out.push({
+          uid: uid,
+          calendar: calName,
+          summary: summary,
+          description: desc,
+          location: loc,
+          url: url,
+          start: s.toISOString(),
+          end: e ? e.toISOString() : null,
+          status: status,
+          recurrence: rec || null,
+          organizer: org || null,
+          attendees: atts
+        });
+      } catch (_) {}
+    }
+  }
+  return JSON.stringify(out);
+}"#;
+
+/// Maximum wall-clock execution time for the macOS `osascript` Apple Calendar JXA bridge.
+pub const APPLE_CALENDAR_JXA_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs a subprocess with a strict wall-clock timeout while draining stdout/stderr on background
+/// reader threads to avoid OS pipe buffer deadlocks, killing and reaping the child on timeout.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn run_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration as StdDuration, Instant};
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed spawning subprocess")?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+    let stderr_thread = std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            pipe.read_to_end(&mut buf)?;
+        }
+        Ok(buf)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("failed polling subprocess status")?
+        {
+            break Some(status);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break None;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(StdDuration::from_millis(25)));
+    };
+
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = stdout_thread.join();
+        let _ = stderr_thread.join();
+        bail!(
+            "subprocess timed out after {}s (macOS Automation prompt or Calendar.app may be blocking)",
+            timeout.as_secs()
+        );
+    };
+
+    let stdout = stdout_thread
+        .join()
+        .map_err(|_| anyhow!("subprocess stdout reader thread panicked"))?
+        .context("failed reading subprocess stdout")?;
+    let stderr = stderr_thread
+        .join()
+        .map_err(|_| anyhow!("subprocess stderr reader thread panicked"))?
+        .context("failed reading subprocess stderr")?;
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs the macOS Calendar.app JXA bridge via `osascript` (zero `unsafe` code, bounded timeout).
+/// On non-macOS targets, returns a clear error explaining alternatives.
+pub fn run_apple_calendar_jxa(start_utc: DateTime<Utc>, end_utc: DateTime<Utc>) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let start_arg = start_utc.to_rfc3339();
+        let end_arg = end_utc.to_rfc3339();
+        let mut cmd = std::process::Command::new("osascript");
+        cmd.args([
+            "-l",
+            "JavaScript",
+            "-e",
+            APPLE_CALENDAR_JXA_SCRIPT,
+            &start_arg,
+            &end_arg,
+        ]);
+        let output = run_command_with_timeout(&mut cmd, APPLE_CALENDAR_JXA_TIMEOUT)
+            .context("failed executing macOS `osascript` for Apple Calendar sync")?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            if stderr.contains("-1743") || stderr.to_ascii_lowercase().contains("not authorized") {
+                bail!(
+                    "macOS denied Automation access to Calendar.app ({stderr}). Grant permission in System Settings -> Privacy & Security -> Automation -> allow your terminal to control Calendar."
+                );
+            }
+            bail!("Apple Calendar JXA reader failed: {stderr}");
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (start_utc, end_utc);
+        bail!(
+            "Apple Calendar local sync via JXA is only supported on macOS; on Linux/Windows configure iCloud CalDAV (`caldav_url = \"https://caldav.icloud.com/\"`) or read-only `ics_urls`"
+        )
+    }
+}
+
+/// Cross-platform Apple Calendar sync entry point with injectable runner (for deterministic tests).
+pub async fn sync_apple_calendar_with_runner<F>(
+    store: &Store,
+    calendar_id: &str,
+    owner_email: Option<&str>,
+    daily_sync_mb: u64,
+    breaker: CircuitBreakerConfig,
+    opts: &SyncOptions,
+    runner: F,
+) -> Result<SyncReport>
+where
+    F: FnOnce(DateTime<Utc>, DateTime<Utc>) -> Result<String> + Send + 'static,
+{
+    let now = Utc::now();
+    let start_utc = now - Duration::days(opts.calendar_days_back.max(1));
+    let end_utc = now + Duration::days(opts.calendar_days_ahead.max(1));
+
+    let raw_json = tokio::task::spawn_blocking(move || runner(start_utc, end_utc))
+        .await
+        .context("Apple Calendar reader task panicked")??;
+
+    let mut guard = SyncBudgetGuard::new(daily_sync_mb, breaker);
+    guard
+        .record_bytes(raw_json.len() as u64)
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+    let events = parse_apple_calendar_json(&raw_json, calendar_id, owner_email)?;
+    let mut report = SyncReport {
+        account_id: calendar_id.to_string(),
+        calendar_sources: vec!["apple-calendar".to_string()],
+        ..SyncReport::default()
+    };
+    for ev in events {
+        report.alerts_caught += ev.alerts.len();
+        store.upsert_calendar_event(&ev).await?;
+        report.events_synced += 1;
+    }
+    report.bytes_transferred = guard.used_bytes;
+    Ok(report)
+}
+
+/// Standalone macOS Apple Calendar sync helper (zero `config.toml` required).
+pub async fn sync_apple_calendar(
+    store: &Store,
+    calendar_id: &str,
+    owner_email: Option<&str>,
+    opts: &SyncOptions,
+) -> Result<SyncReport> {
+    sync_apple_calendar_with_runner(
+        store,
+        calendar_id,
+        owner_email,
+        512,
+        CircuitBreakerConfig::default(),
+        opts,
+        run_apple_calendar_jxa,
+    )
+    .await
+}
+
+/// Syncs macOS Apple Calendar events associated with a configured `AccountConfig`.
+pub async fn sync_apple_calendar_account(
+    store: &Store,
+    account: &AccountConfig,
+    opts: &SyncOptions,
+) -> Result<SyncReport> {
+    account.validate()?;
+    sync_apple_calendar_with_runner(
+        store,
+        &account.id,
+        Some(&account.email),
+        account.daily_sync_mb,
+        account.circuit_breaker.clone(),
+        opts,
+        run_apple_calendar_jxa,
+    )
+    .await
+}
+
 /// Syncs RFC 5545 calendar events from a CalDAV server via `PROPFIND` + `REPORT`,
-/// sanitizing all untrusted `.ics` fields and storing them in Turso `Store`.
+/// authenticating with OAuth2 Bearer when configured (Google CalDAV / BYO OAuth) or falling
+/// back to Basic app-password auth, sanitizing all untrusted `.ics` fields into Turso `Store`.
 pub async fn sync_caldav_account(
     store: &Store,
     account: &AccountConfig,
     opts: &SyncOptions,
 ) -> Result<SyncReport> {
     account.validate()?;
-    let caldav_url = account
-        .effective_caldav_url()
+    let raw_caldav_url = account
+        .resolved_caldav_url()
         .ok_or_else(|| anyhow!("account `{}` has no caldav_url configured", account.id))?;
-    let password = account.resolve_caldav_secret_with_fnox_config(opts.fnox_config.as_deref())?;
-    let client = build_http_client(account.proxy_url.as_deref())?;
+    let caldav_url = normalize_and_validate_calendar_url(&raw_caldav_url)
+        .with_context(|| format!("invalid caldav_url on account `{}`", account.id))?;
+    let oauth_bearer =
+        resolve_account_oauth_bearer(account, opts.fnox_config.as_deref(), None).await?;
+    let basic_password = if oauth_bearer.is_none() {
+        Some(account.resolve_caldav_secret_with_fnox_config(opts.fnox_config.as_deref())?)
+    } else {
+        None
+    };
+    let auth = match (&oauth_bearer, &basic_password) {
+        (Some(token), _) => CalDavAuth::Bearer(token),
+        (None, Some(password)) => CalDavAuth::Basic {
+            username: &account.email,
+            password,
+        },
+        (None, None) => unreachable!("either oauth_bearer or basic_password is resolved"),
+    };
+
+    let client = build_same_origin_calendar_http_client(account.proxy_url.as_deref())?;
     let mut guard = SyncBudgetGuard::new(account.daily_sync_mb, account.circuit_breaker.clone());
 
-    let propfind_xml = caldav_propfind(&client, caldav_url, &account.email, &password).await?;
-    guard
-        .record_bytes(propfind_xml.len() as u64)
-        .map_err(|e| anyhow!(e.to_string()))?;
+    let _propfind_xml = caldav_propfind_with_auth(&client, &caldav_url, auth, &mut guard).await?;
 
     let now = Utc::now();
     let start_utc = now - Duration::days(opts.calendar_days_back.max(1));
     let end_utc = now + Duration::days(opts.calendar_days_ahead.max(1));
-    let events = caldav_report_vevents(
+    let events = caldav_report_vevents_with_auth(
         &client,
-        caldav_url,
+        &caldav_url,
         &account.id,
-        &account.email,
-        &password,
+        Some(&account.email),
+        auth,
         start_utc,
         end_utc,
+        &mut guard,
     )
     .await?;
 
     let mut report = SyncReport {
         account_id: account.id.clone(),
+        calendar_sources: vec!["caldav".to_string()],
         ..SyncReport::default()
     };
     if let Some(preset) = account.preset()
@@ -1764,8 +2863,20 @@ pub async fn sync_caldav_account(
     Ok(report)
 }
 
-/// Unified sync orchestrator: syncs JMAP (preferred if `jmap_url` configured) or IMAP
-/// (if `imap_host` configured), plus CalDAV (if `caldav_url` configured).
+fn merge_calendar_report(combined: &mut SyncReport, cal_rep: SyncReport) {
+    combined.events_synced += cal_rep.events_synced;
+    combined.alerts_caught += cal_rep.alerts_caught;
+    combined.bytes_transferred += cal_rep.bytes_transferred;
+    combined.warnings.extend(cal_rep.warnings);
+    for src in cal_rep.calendar_sources {
+        if !combined.calendar_sources.contains(&src) {
+            combined.calendar_sources.push(src);
+        }
+    }
+}
+
+/// Unified sync orchestrator: syncs mail (JMAP preferred over IMAP) plus all configured
+/// calendar sources (CalDAV, `.ics` URL feeds, Microsoft Graph, and macOS Apple Calendar).
 pub async fn sync_account(
     store: &Store,
     account: &AccountConfig,
@@ -1777,8 +2888,34 @@ pub async fn sync_account(
         ..SyncReport::default()
     };
 
+    let has_any_calendar = account.caldav_url.is_some()
+        || !account.ics_urls.is_empty()
+        || account.effective_microsoft_graph_url().is_some()
+        || account.apple_calendar;
+    let is_microsoft_graph_only = account.effective_microsoft_graph_url().is_some()
+        && account.imap_host.is_none()
+        && account.secret_ref.is_none();
+    let has_explicit_or_mail_creds = account.imap_host.is_some()
+        || account.secret_ref.is_some()
+        || (account.oauth_refresh_token_ref.is_some()
+            && account.oauth_client_secret_ref.is_some()
+            && !is_microsoft_graph_only);
+    let should_sync_jmap = account.jmap_url.is_some()
+        || (account.effective_jmap_url().is_some() && account.secret_ref.is_some());
+    let should_sync_imap = account.imap_host.is_some()
+        || (account.effective_imap_host().is_some()
+            && (has_explicit_or_mail_creds || !has_any_calendar));
+    let has_caldav_creds = account.caldav_secret_ref.is_some()
+        || account.secret_ref.is_some()
+        || account.oauth_refresh_token_ref.is_some()
+        || account.oauth_access_token_ref.is_some();
+    let should_sync_caldav = account.caldav_url.is_some()
+        || (account.resolved_caldav_url().is_some()
+            && has_caldav_creds
+            && !is_microsoft_graph_only);
+
     let mut did_any = false;
-    if account.effective_jmap_url().is_some() {
+    if should_sync_jmap {
         did_any = true;
         let mail_rep = sync_jmap_account(store, account, opts).await?;
         combined.mail_protocol = mail_rep.mail_protocol;
@@ -1786,7 +2923,7 @@ pub async fn sync_account(
         combined.alerts_caught += mail_rep.alerts_caught;
         combined.bytes_transferred += mail_rep.bytes_transferred;
         combined.warnings.extend(mail_rep.warnings);
-    } else if account.effective_imap_host().is_some() {
+    } else if should_sync_imap {
         did_any = true;
         let mail_rep = sync_imap_account(store, account, opts).await?;
         combined.mail_protocol = mail_rep.mail_protocol;
@@ -1796,18 +2933,33 @@ pub async fn sync_account(
         combined.warnings.extend(mail_rep.warnings);
     }
 
-    if account.effective_caldav_url().is_some() {
+    if should_sync_caldav {
         did_any = true;
         let cal_rep = sync_caldav_account(store, account, opts).await?;
-        combined.events_synced += cal_rep.events_synced;
-        combined.alerts_caught += cal_rep.alerts_caught;
-        combined.bytes_transferred += cal_rep.bytes_transferred;
-        combined.warnings.extend(cal_rep.warnings);
+        merge_calendar_report(&mut combined, cal_rep);
+    }
+
+    if !account.ics_urls.is_empty() {
+        did_any = true;
+        let ics_rep = sync_ics_feeds_account(store, account, opts).await?;
+        merge_calendar_report(&mut combined, ics_rep);
+    }
+
+    if account.effective_microsoft_graph_url().is_some() {
+        did_any = true;
+        let graph_rep = sync_microsoft_graph_calendar(store, account, opts).await?;
+        merge_calendar_report(&mut combined, graph_rep);
+    }
+
+    if account.apple_calendar {
+        did_any = true;
+        let apple_rep = sync_apple_calendar_account(store, account, opts).await?;
+        merge_calendar_report(&mut combined, apple_rep);
     }
 
     if !did_any {
         bail!(
-            "account `{}` has no jmap_url, imap_host, or caldav_url configured",
+            "account `{}` has no jmap_url, imap_host, caldav_url, ics_urls, microsoft_graph_url, or apple_calendar configured",
             account.id
         );
     }
@@ -1867,5 +3019,340 @@ mod tests {
         assert!(build_http_client(Some("socks5h://127.0.0.1:7890")).is_ok());
         assert!(build_http_client(Some("http://127.0.0.1:8080")).is_ok());
         assert!(build_http_client(Some("badscheme://host")).is_err());
+        assert!(build_calendar_http_client(None).is_ok());
+        assert!(build_calendar_http_client(Some("socks5h://127.0.0.1:7890")).is_ok());
+    }
+
+    #[test]
+    fn microsoft_oauth_authorize_url_includes_pkce_and_tenant() {
+        let (_verifier, challenge) = generate_pkce_verifier_and_challenge();
+        let url = build_microsoft_oauth_authorize_url(
+            "ms-client-id-123",
+            "http://127.0.0.1:43210/callback",
+            "state-xyz",
+            &challenge,
+            "common",
+            DEFAULT_MICROSOFT_OAUTH_SCOPES,
+        )
+        .unwrap();
+        assert!(url.starts_with("https://login.microsoftonline.com/common/oauth2/v2.0/authorize?"));
+        assert!(url.contains("client_id=ms-client-id-123"));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("Calendars.ReadWrite"));
+        assert!(url.contains("offline_access"));
+        assert!(url.contains("state=state-xyz"));
+
+        let custom = build_microsoft_oauth_authorize_url(
+            "ms-client-id-123",
+            "http://127.0.0.1:43210/callback",
+            "state-xyz",
+            &challenge,
+            "consumers",
+            &["Calendars.Read", "offline_access"],
+        )
+        .unwrap();
+        assert!(
+            custom
+                .starts_with("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?")
+        );
+        assert!(
+            build_microsoft_oauth_authorize_url(
+                "ms-client-id-123",
+                "http://127.0.0.1:43210/callback",
+                "state-xyz",
+                &challenge,
+                "../evil",
+                DEFAULT_MICROSOFT_OAUTH_SCOPES,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_apple_calendar_runner_returns_clear_error() {
+        let now = Utc::now();
+        let err = run_apple_calendar_jxa(now - Duration::days(1), now + Duration::days(1))
+            .expect_err("Apple Calendar JXA must return a clear error on non-macOS");
+        let msg = err.to_string();
+        assert!(msg.contains("macOS"));
+        assert!(msg.contains("CalDAV") || msg.contains("ics_urls"));
+    }
+
+    #[test]
+    fn calendar_redirect_policy_blocks_downgrades_loopback_pivots_and_cross_origin() {
+        let remote = reqwest::Url::parse("https://calendar.example.com/feed.ics").unwrap();
+        let other_https = reqwest::Url::parse("https://cdn.example.com/feed.ics").unwrap();
+        let same_origin = reqwest::Url::parse("https://calendar.example.com/v2/feed.ics").unwrap();
+        let local_http = reqwest::Url::parse("http://127.0.0.1:8080/secret").unwrap();
+        let local_https = reqwest::Url::parse("https://127.0.0.1:8443/secret").unwrap();
+        let localhost_https = reqwest::Url::parse("https://localhost/secret").unwrap();
+        let ipv6_loopback = reqwest::Url::parse("https://[::1]/secret").unwrap();
+        let sub_localhost = reqwest::Url::parse("https://bridge.localhost/secret").unwrap();
+
+        // Remote -> loopback (both http and https) MUST be rejected
+        for target in [
+            &local_http,
+            &local_https,
+            &localhost_https,
+            &ipv6_loopback,
+            &sub_localhost,
+        ] {
+            assert!(
+                validate_calendar_redirect_hop(std::slice::from_ref(&remote), target, false)
+                    .is_err(),
+                "expected remote -> `{target}` redirect to be blocked"
+            );
+        }
+
+        // HTTPS -> HTTP downgrade even on loopback MUST be rejected
+        assert!(
+            validate_calendar_redirect_hop(std::slice::from_ref(&local_https), &local_http, false)
+                .is_err()
+        );
+
+        // ICS feed (same_origin_only=false) permits remote HTTPS -> remote HTTPS
+        assert!(
+            validate_calendar_redirect_hop(std::slice::from_ref(&remote), &other_https, false)
+                .is_ok()
+        );
+
+        // Graph/CalDAV (same_origin_only=true) blocks cross-origin HTTPS and allows same-origin
+        assert!(
+            validate_calendar_redirect_hop(std::slice::from_ref(&remote), &other_https, true)
+                .is_err()
+        );
+        assert!(
+            validate_calendar_redirect_hop(std::slice::from_ref(&remote), &same_origin, true)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn caldav_xml_decodes_google_cr_lf_and_quote_entities_without_double_decoding() {
+        let xml = concat!(
+            r#"<?xml version="1.0" encoding="utf-8"?>"#,
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">"#,
+            r#"<D:response><D:propstat><D:prop><C:calendar-data>"#,
+            "BEGIN:VCALENDAR&#13;\n",
+            "VERSION:2.0&#xD;\n",
+            "BEGIN:VEVENT&#x0D;\n",
+            "UID:google-caldav-1@example.com&#13;\n",
+            "DTSTART:20261215T100000Z&#13;\n",
+            "DTEND:20261215T110000Z&#13;\n",
+            "SUMMARY:Q&amp;A &quot;Budget&quot; &apos;Review&apos; &lt;2026&gt;&#13;\n",
+            "DESCRIPTION:Literal entity &amp;#13; stays escaped&#13;\n",
+            "END:VEVENT&#13;\n",
+            "END:VCALENDAR",
+            r#"</C:calendar-data></D:prop></D:propstat></D:response></D:multistatus>"#
+        );
+
+        let events =
+            extract_events_from_caldav_xml(xml, "google-cal", Some("alice@gmail.com")).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid, "google-caldav-1@example.com");
+        assert_eq!(events[0].summary, "Q&A \"Budget\" 'Review' <2026>");
+        assert_eq!(events[0].description, "Literal entity &#13; stays escaped");
+    }
+
+    #[tokio::test]
+    async fn chunked_ics_and_graph_responses_enforce_sync_budget_incrementally() {
+        // Chunked HTTP/1.1 server sending ~1.5 MB with NO Content-Length header
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\nTransfer-Encoding: chunked\r\n\r\n";
+                if stream.write_all(headers.as_bytes()).await.is_err() {
+                    continue;
+                }
+                let chunk_data = vec![b'A'; 128 * 1024];
+                let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+                for _ in 0..16 {
+                    if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
+                        || stream.write_all(&chunk_data).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let client = build_calendar_http_client(None).unwrap();
+        let mut guard = SyncBudgetGuard::new(1, CircuitBreakerConfig::default());
+        let err = fetch_ics_feed(
+            &client,
+            &format!("http://{addr}/huge.ics"),
+            "chunked-ics",
+            None,
+            &mut guard,
+        )
+        .await
+        .expect_err("chunked ICS exceeding 1 MB budget must fail");
+        assert!(err.to_string().contains("budget exceeded"), "{err}");
+
+        let mut graph_guard = SyncBudgetGuard::new(1, CircuitBreakerConfig::default());
+        let now = Utc::now();
+        let graph_err = fetch_microsoft_graph_calendar_view(
+            &client,
+            &format!("http://{addr}/v1.0/me/calendarView"),
+            &SecretString::from("tok".to_string()),
+            now - Duration::days(1),
+            now + Duration::days(1),
+            "chunked-graph",
+            None,
+            &mut graph_guard,
+        )
+        .await
+        .expect_err("chunked Graph response exceeding 1 MB budget must fail");
+        assert!(
+            graph_err.to_string().contains("budget exceeded"),
+            "{graph_err}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graph_next_link_rejects_scheme_change_and_caldav_enforces_report_budget_and_same_origin()
+     {
+        // 1. Graph @odata.nextLink scheme change (http -> https on same loopback host/port)
+        let graph_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let graph_addr = graph_listener.local_addr().unwrap();
+        let graph_srv = tokio::spawn(async move {
+            let (mut stream, _) = graph_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let body = format!(
+                r#"{{"value":[],"@odata.nextLink":"https://{graph_addr}/v1.0/me/calendarView?$skiptoken=2"}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let client = build_same_origin_calendar_http_client(None).unwrap();
+        let mut guard = SyncBudgetGuard::new(10, CircuitBreakerConfig::default());
+        let now = Utc::now();
+        let err = fetch_microsoft_graph_calendar_view(
+            &client,
+            &format!("http://{graph_addr}/v1.0/me/calendarView"),
+            &SecretString::from("tok".to_string()),
+            now - Duration::days(1),
+            now + Duration::days(1),
+            "graph-scheme",
+            None,
+            &mut guard,
+        )
+        .await
+        .expect_err("scheme change in @odata.nextLink must be rejected");
+        assert!(
+            err.to_string().contains("scheme-changed") || err.to_string().contains("cross-origin"),
+            "{err}"
+        );
+        graph_srv.abort();
+
+        // 2. CalDAV REPORT charges SyncBudgetGuard and rejects oversized chunked REPORT
+        let caldav_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let caldav_addr = caldav_listener.local_addr().unwrap();
+        let caldav_srv = tokio::spawn(async move {
+            let (mut stream, _) = caldav_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let headers = "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = stream.write_all(headers.as_bytes()).await;
+            let chunk_data = vec![b'X'; 128 * 1024];
+            let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+            for _ in 0..16 {
+                if stream.write_all(chunk_hdr.as_bytes()).await.is_err()
+                    || stream.write_all(&chunk_data).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+
+        let mut caldav_guard = SyncBudgetGuard::new(1, CircuitBreakerConfig::default());
+        let report_err = caldav_report_vevents_with_auth(
+            &client,
+            &format!("http://{caldav_addr}/cal/"),
+            "caldav-budget",
+            Some("alice@example.com"),
+            CalDavAuth::Bearer(&SecretString::from("tok".to_string())),
+            now - Duration::days(1),
+            now + Duration::days(1),
+            &mut caldav_guard,
+        )
+        .await
+        .expect_err("oversized CalDAV REPORT must exceed SyncBudgetGuard");
+        assert!(
+            report_err.to_string().contains("budget exceeded"),
+            "{report_err}"
+        );
+        assert!(caldav_guard.used_bytes > 1024 * 1024);
+        caldav_srv.abort();
+
+        // 3. Same-origin CalDAV client blocks cross-origin redirect to another port
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        let other_port = redir_addr.port().wrapping_add(1).max(1024);
+        let redir_srv = tokio::spawn(async move {
+            let (mut stream, _) = redir_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/stolen\r\nContent-Length: 0\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        });
+
+        let mut redir_guard = SyncBudgetGuard::new(10, CircuitBreakerConfig::default());
+        let redir_err = caldav_propfind_with_auth(
+            &client,
+            &format!("http://{redir_addr}/cal/"),
+            CalDavAuth::Bearer(&SecretString::from("tok".to_string())),
+            &mut redir_guard,
+        )
+        .await
+        .expect_err("cross-origin CalDAV redirect must be blocked");
+        assert!(
+            format!("{redir_err:#}").contains("cross-origin")
+                || format!("{redir_err:#}").contains("blocked"),
+            "{redir_err:#}"
+        );
+        redir_srv.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_kills_hung_subprocess_and_passes_fast_subprocess() {
+        let mut fast = std::process::Command::new("sh");
+        fast.args(["-c", "printf ok"]);
+        let out = run_command_with_timeout(&mut fast, std::time::Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"ok");
+
+        let mut slow = std::process::Command::new("sh");
+        slow.args(["-c", "sleep 5"]);
+        let start = std::time::Instant::now();
+        let err = run_command_with_timeout(&mut slow, std::time::Duration::from_millis(150))
+            .expect_err("hung subprocess must time out");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

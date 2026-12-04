@@ -1,7 +1,7 @@
 ---
 type: Component
 title: Standard-Protocol Live Sync, fnox Secrets, Outbound Dispatch & Per-Account Proxy
-description: Live IMAP/JMAP/CalDAV sync adapters, pure-Rust SMTP/JMAP outbox dispatch, fnox secret vault references, BYO-GCP OAuth PKCE loopback flow, 30+ global/APAC provider presets, and per-account socks5h proxy routing.
+description: Live IMAP/JMAP/CalDAV, ICS subscription feed, Microsoft Graph, and macOS Apple Calendar sync adapters, pure-Rust SMTP/JMAP outbox dispatch, fnox secret vault references, BYO Google and Microsoft Entra OAuth2 PKCE loopback flows, 30+ global/APAC provider presets, and per-account socks5h proxy routing.
 tags:
   - architecture
   - sync
@@ -34,6 +34,11 @@ keywords:
   - qq
   - feishu
   - dingtalk
+  - ics_urls
+  - microsoft graph
+  - entra id
+  - apple calendar
+  - ssrf
 covers:
   - src/sync.rs
   - src/config.rs
@@ -41,7 +46,7 @@ covers:
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-04T09:00:00Z'
+  at: '2026-12-04T16:45:00Z'
 sources:
   - id: wardbox-config
     resource: src/config.rs
@@ -60,8 +65,9 @@ sources:
 
 # Live Sync, BYO OAuth Loopback & Approved Dispatch
 
-- **Live Sync (`wardbox sync`):** Fetches recent messages over TLS IMAP (pure-Rust `tokio-rustls`) or JMAP and events over CalDAV (`PROPFIND`/`REPORT`), routing every inbound payload through [Sanitizer](/architecture/sanitize.md) and [Calendar](/architecture/calendar.md) before persisting into [Store](/architecture/store.md).[^wardbox-agents]
-- **BYO Google OAuth2 Loopback (`wardbox auth google`):** Runs a local `127.0.0.1` PKCE S256 loopback authorization flow using the user's personal GCP Desktop OAuth Client ID/Secret (referenced via `fnox:`, `env:`, `keyring:`, or `file:`) and optionally saves the returned refresh token directly into `fnox` (`--save-to-fnox`) or a `chmod 600` file (`--save-to-file`).[^wardbox-config]
+- **Live Sync (`wardbox sync`):** Fetches recent messages over TLS IMAP (pure-Rust `tokio-rustls`) or JMAP and events across four universal calendar transports — **CalDAV** (`PROPFIND`/`REPORT` with Basic or OAuth2 Bearer auth), read-only **`.ics`/`webcal://` subscription feeds** (`ics_urls`), **Microsoft Graph `/me/calendarView`** (with `@odata.nextLink` same-origin pagination), and **macOS Apple Calendar.app** via zero-`unsafe` JXA (`osascript`, `apple_calendar = true` or standalone `wardbox sync --apple-calendar`) — routing every inbound payload through [Sanitizer](/architecture/sanitize.md) and [Calendar](/architecture/calendar.md) before persisting into [Store](/architecture/store.md).[^wardbox-agents]
+- **Calendar URL & Redirect SSRF Hygiene:** `normalize_and_validate_calendar_url()` normalizes `webcal://` to `https://`, restricts cleartext `http://` strictly to loopback hosts (`127.0.0.1`, `localhost`, `::1`, `*.localhost`), validates `ics_urls`, `caldav_url`, and `microsoft_graph_url`, and blocks cloud metadata, ULA, link-local, unspecified, and IPv4-mapped loopback addresses (`169.254.0.0/16`, `fe80::/10`, `fc00::/7` incl. AWS IPv6 IMDS `fd00:ec2::254`, `[::ffff:127.0.0.0/8]`, `0.0.0.0`, `::`, `100.100.100.200`, `metadata.google.internal`, `metadata.goog`). `build_calendar_http_client()` enforces per-hop validation (max 5 hops) while blocking `https -> http` downgrades and remote-to-loopback pivots; `build_same_origin_calendar_http_client()` additionally pins authenticated CalDAV and Microsoft Graph redirects to the initial origin (`scheme`, `host`, `port`). All HTTP calendar bodies stream incrementally via `chunk()` against `SyncBudgetGuard`, and the macOS `osascript` JXA bridge enforces a 30-second bounded subprocess timeout.[^wardbox-config]
+- **BYO Google & Microsoft Entra OAuth2 Loopback (`wardbox auth google`, `wardbox auth microsoft`):** Runs local `127.0.0.1` PKCE S256 loopback authorization flows using the user's personal GCP Desktop or Microsoft Entra ID public-client App Registration (zero bundled Client IDs; secret refs via `fnox:`, `env:`, `keyring:`, or `file:`) and optionally saves the returned refresh token directly into `fnox` (`--save-to-fnox`) or a `chmod 600` file (`--save-to-file`).[^wardbox-config]
 - **Outbound Dispatch (`src/dispatch.rs`):** Transmits only `approved` Ring 4 outbox items over pure-Rust `lettre` (`tokio1-rustls-tls`) SMTP or JMAP after re-verifying the canonical SHA-256 payload digest, transitioning the row to `dispatched` and appending to `audit_log`.[^wardbox-dispatch]
 
 # Provider Presets & Wire-Level Quirks

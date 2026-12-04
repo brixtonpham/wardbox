@@ -32,13 +32,15 @@ keywords:
   - opencode
   - cursor
   - fnox
+  - yolo-safe
+  - auto-approve-trusted
 covers:
   - src/mcp.rs
   - src/integrate.rs
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-04T09:00:00Z'
+  at: '2026-12-04T17:15:00Z'
 sources:
   - id: wardbox-agents
     resource: AGENTS.md
@@ -56,6 +58,7 @@ For why wardbox uses a compact protocol surface instead of mirroring raw provide
 - **Strict `<15 KB` Schema Budget:** The serialized `tools/list` payload stays strictly under `5 KB` for read-only and under `15 KB` for full dispatch (compared to Google Hosted Workspace MCP's `551 KB`), preserving agent context windows.[^wardbox-agents]
 - **Ring-Filtered Discovery:** Tools above the active `CapabilityRing` (from [Policy](/architecture/policy.md)) are omitted from `tools/list` AND rejected at execution time. Default ring is `read`.
 - **Forbidden Tools:** `EXPUNGE`, permanent delete, direct send, and outbox approval tools are never exposed via MCP.[^wardbox-agents]
+- **Opt-In Trusted Auto-Approve (`McpServer::with_trusted_auto_approve`):** Passing `--auto-approve-trusted` to `wardbox mcp` loads `trusted_recipients` from `config.toml` (failing closed with a warning on `stderr` if missing/empty so `stdout` JSON-RPC framing stays intact) and lets `outbox_enqueue_send` delegate to `Store::enqueue_outbox_action_with_policy`. Adds zero tools and zero bytes to `tools/list`.[^wardbox-agents]
 - **Cross-Domain Primitives:** Exposes `mail_calendar_schedule_assist` to bridge sanitized email threads from [Store](/architecture/store.md) + [Sanitizer](/architecture/sanitize.md) with deterministic free/busy windows from [Calendar](/architecture/calendar.md), attendee-free tentative holds, and staged draft replies.
 - **Zero-Credential Sandbox:** Launching with `--sample` serves the preloaded demo corpus (EN/ZH/TW mail, recurring calendar conflicts, and 3 live indirect prompt-injection attacks) without touching real accounts.
 
@@ -71,6 +74,6 @@ When exposed over an HTTPS tunnel (Cloudflare Tunnel, Tailscale Funnel, or rever
 
 # Universal AI Client Integration (`src/integrate.rs`)
 
-`wardbox integrate <target> [--ring ...] [--with-fnox] [--write] [--output PATH] [--json]` generates or safely merges MCP entries for 10 targets (`claude-code`, `claude-desktop`, `gemini-cli`, `agy`, `codex`, `opencode`, `cursor`, `openclaw`, `chatgpt`, `fnox`) plus `all`. `--with-fnox` wraps stdio launch in `fnox exec -- wardbox mcp --ring <ring>`, and `--write` preserves all existing sibling servers and top-level keys in target JSON/TOML files.[^wardbox-agents]
+`wardbox integrate <target> [--ring ...] [--with-fnox] [--yolo-safe] [--write] [--output PATH] [--json]` generates or safely merges MCP entries for 10 targets (`claude-code`, `claude-desktop`, `gemini-cli`, `agy`, `codex`, `opencode`, `cursor`, `openclaw`, `chatgpt`, `fnox`) plus `all`. `--with-fnox` wraps stdio launch in `fnox exec -- wardbox mcp --ring <ring>`, `--write` preserves all existing sibling servers and top-level keys in target JSON/TOML files, and `--yolo-safe` emits per-client autonomous launch commands (`claude --dangerously-skip-permissions`, `codex --yolo`, `agy --dangerously-skip-permissions`, `gemini --yolo`, `opencode`, `openclaw`, `cursor`, `claude-desktop`) plus Rust 4-ring boundary reminders while keeping `--ring` pinned and never injecting `--auto-approve-trusted`.[^wardbox-agents]
 
 [^wardbox-agents]: wardbox repository layout and rules (`AGENTS.md`)
