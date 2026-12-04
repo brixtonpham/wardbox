@@ -20,6 +20,7 @@ covers:
   - Cargo.toml
   - AGENTS.md
   - mise.toml
+  - .github/**
   - src/lib.rs
   - src/main.rs
   - src/config.rs
@@ -59,12 +60,15 @@ sources:
 2. Never bundle a shared Google OAuth Client ID; see [Zero-CASA BYO OAuth](/decisions/zero-casa-byo-oauth.md).
 3. Never expose `EXPUNGE`, permanent delete, or direct unapproved send/RSVP tools in MCP `tools/list`; see [Four-Ring Outbox Security](/decisions/four-ring-outbox-security.md).
 4. Keep default MCP `tools/list` schema strictly under `15 KB`; see [Custom Compact MCP Protocol](/decisions/custom-compact-mcp-protocol.md).
-5. Default local storage & search uses pure-Rust Turso embedded SQL + native Tantivy BM25 FTS (`ngram`) with optional encrypted Turso Cloud sync and zero mandatory vector runtimes; see [Turso Embedded FTS Default](/decisions/turso-embedded-fts-default.md).
+5. `main` takes changes only through squash-merged PRs that pass the `aggregate` and `guard` checks; see [PR Auto-Merge & Release Flow](/decisions/pr-automerge-release-flow.md).
+6. Default local storage & search uses pure-Rust Turso embedded SQL + native Tantivy BM25 FTS (`ngram`) with optional encrypted Turso Cloud sync and zero mandatory vector runtimes; see [Turso Embedded FTS Default](/decisions/turso-embedded-fts-default.md).
 
 # Verification Commands
 
 ```bash
 mise run check   # cargo fmt --check, clippy --all-targets -- -D warnings, cargo test
+mise run guard   # AI attribution, gitleaks secret scan, okf validate --strict
+mise run pr      # push, open the PR, enable squash auto-merge
 mise run demo    # zero-credential live security and scheduling sandbox
 ```
 

@@ -26,10 +26,26 @@ Project knowledge lives in `.okf/`. Update it in the same change as the code it 
 - `mise run test` — run full Rust test suite
 - `mise run demo` — run zero-credential live security & scheduling demo
 
+## Workflow: branch, PR, CI, auto-merge, release
+
+`main` takes changes only through squash-merged PRs. The ruleset "main: merge only on green aggregate and guard" blocks direct pushes, force pushes and deletion of `main`.
+
+1. Branch off `main` with a type prefix: `feat/`, `fix/`, `perf/`, `refactor/`, `docs/`, `ci/`, `build/`, `chore/`, `release/`.
+2. Commit with Conventional Commit messages. The PR title is a Conventional Commit too: it becomes the squash commit title, and the PR body becomes its message.
+3. Run `mise run check` and `mise run guard` before you push.
+4. Run `mise run pr`. It pushes, opens the PR from the commits, and enables `--auto --squash --delete-branch`.
+5. The PR merges by itself when the two required checks pass:
+   - `aggregate` (`.github/workflows/ci.yml`): fans in fmt, clippy `-D warnings`, tests on Linux/macOS/Windows, the demo smoke test, and MSRV 1.88.
+   - `guard` (`.github/workflows/guard.yml`): no AI attribution in files, commits or PR text (`scripts/attribution-guard.sh`), no secrets in history (`gitleaks`), and `okf validate .okf --strict`.
+6. GitHub deletes the head branch after the merge.
+
+Releases: bump `version` in `Cargo.toml` (and `Cargo.lock`) in a `release/vX.Y.Z` PR. After it merges, `tag-release.yml` tags `vX.Y.Z` and dispatches `release.yml`, which checks the tag and publishes the binaries. Dependabot patch and minor updates enable auto-merge on their own (`dependabot-automerge.yml`).
+
 ## Rules
 
 - `#![forbid(unsafe_code)]` across the entire crate.
 - Never bundle a shared Google OAuth Client ID (zero CASA Tier 2 cost; use BYO GCP OAuth wizard + native IMAP/JMAP/CalDAV).
 - Never expose `EXPUNGE`, permanent delete, or direct unapproved send/RSVP tools in MCP `tools/list`.
 - Keep default MCP `tools/list` schema strictly under `15 KB`.
+- No AI attribution in commits, PR text, code or docs. The `guard` check enforces it.
 - All files, commits, and docs stay in English except intentional localized README translations (`README.zh-CN.md`, `README.zh-TW.md`).
