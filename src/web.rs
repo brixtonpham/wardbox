@@ -333,7 +333,7 @@ async fn handle_dashboard(
             .into_response();
     }
 
-    let stats = match state.store.stats() {
+    let stats = match state.store.stats().await {
         Ok(s) => s,
         Err(err) => {
             return (
@@ -374,10 +374,10 @@ async fn handle_dashboard(
 
     let mcp_bytes = McpServer::tools_list_json_bytes(state.ring);
     let view_body = match view {
-        ActiveView::Outbox => render_outbox_view(&state, &nav, &stats, mcp_bytes),
-        ActiveView::Inbox => render_inbox_view(&state, &nav),
-        ActiveView::Calendar => render_calendar_view(&state),
-        ActiveView::Firewall => render_firewall_view(&state, &nav),
+        ActiveView::Outbox => render_outbox_view(&state, &nav, &stats, mcp_bytes).await,
+        ActiveView::Inbox => render_inbox_view(&state, &nav).await,
+        ActiveView::Calendar => render_calendar_view(&state).await,
+        ActiveView::Firewall => render_firewall_view(&state, &nav).await,
         ActiveView::Mcp => render_mcp_view(&state),
     };
 
@@ -436,13 +436,13 @@ fn render_flash_banner(
     )
 }
 
-fn render_outbox_view(
+async fn render_outbox_view(
     state: &WebState,
     nav: &NavCtx<'_>,
     stats: &StoreStats,
     mcp_bytes: usize,
 ) -> String {
-    let all_outbox = state.store.list_outbox(None).unwrap_or_default();
+    let all_outbox = state.store.list_outbox(None).await.unwrap_or_default();
     let total_count = all_outbox.len();
     let pending_count = all_outbox.iter().filter(|i| i.status == "pending").count();
     let approved_count = all_outbox.iter().filter(|i| i.status == "approved").count();
@@ -626,10 +626,15 @@ fn render_outbox_view(
     }
 
     // Compact recent sanitization alerts preview with link to Firewall tab
-    let mail_alerts = state.store.list_messages_with_alerts(5).unwrap_or_default();
+    let mail_alerts = state
+        .store
+        .list_messages_with_alerts(5)
+        .await
+        .unwrap_or_default();
     let cal_alerts: Vec<_> = state
         .store
         .list_calendar_events()
+        .await
         .unwrap_or_default()
         .into_iter()
         .filter(|e| !e.alerts.is_empty())
@@ -731,8 +736,12 @@ fn render_outbox_view(
     )
 }
 
-fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
-    let all_messages = state.store.list_recent_messages(200).unwrap_or_default();
+async fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
+    let all_messages = state
+        .store
+        .list_recent_messages(200)
+        .await
+        .unwrap_or_default();
     let flagged_count = all_messages.iter().filter(|m| !m.alerts.is_empty()).count();
     let archived_count = all_messages.iter().filter(|m| m.is_archived).count();
 
@@ -767,7 +776,11 @@ fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
 
     let (rows, search_bar_html): (Vec<ListRow>, String) = if !nav.q.is_empty() {
         let started = Instant::now();
-        let hits = state.store.search_messages(nav.q, 50).unwrap_or_default();
+        let hits = state
+            .store
+            .search_messages(nav.q, 50)
+            .await
+            .unwrap_or_default();
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let hit_count = hits.len();
 
@@ -793,7 +806,7 @@ fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
 
         let bar = format!(
             r#"<div class="search-status">
-                <span>FTS5 results for <strong>&ldquo;{q}&rdquo;</strong> &middot; <span class="tab-num">{hit_count}</span> hit(s) in <strong class="tab-num">{elapsed_ms:.2} ms</strong></span>
+                <span>Turso FTS BM25 results for <strong>&ldquo;{q}&rdquo;</strong> &middot; <span class="tab-num">{hit_count}</span> hit(s) in <strong class="tab-num">{elapsed_ms:.2} ms</strong></span>
                 <a class="btn btn-ghost btn-sm" href="{clear_href}">Clear search</a>
             </div>"#,
             q = html_escape(nav.q),
@@ -827,19 +840,21 @@ fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
         .filter(|id| !id.is_empty())
         .or_else(|| rows.first().map(|r| r.id.as_str()));
 
-    let selected_record: Option<MessageRecord> = effective_id.and_then(|id| {
-        all_messages
-            .iter()
-            .find(|m| m.id == id)
-            .cloned()
-            .or_else(|| {
+    let selected_record: Option<MessageRecord> = match effective_id {
+        Some(id) => {
+            if let Some(found) = all_messages.iter().find(|m| m.id == id).cloned() {
+                Some(found)
+            } else {
                 state
                     .store
                     .get_thread(id)
+                    .await
                     .ok()
                     .and_then(|t| t.into_iter().find(|m| m.id == id))
-            })
-    });
+            }
+        }
+        None => None,
+    };
 
     let mut list_html = String::new();
     if rows.is_empty() {
@@ -1013,7 +1028,7 @@ fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
         r#"<div class="page-head">
             <div>
                 <h1>Local Inbox</h1>
-                <p class="page-sub">Sanitized mail store with offline CJK/Vietnamese/English SQLite FTS5 trigram search</p>
+                <p class="page-sub">Sanitized mail store with offline CJK/Vietnamese/English Turso FTS BM25 search</p>
             </div>
         </div>
         <div class="filter-bar">{filter_pills}</div>
@@ -1025,8 +1040,8 @@ fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
     )
 }
 
-fn render_calendar_view(state: &WebState) -> String {
-    let events = state.store.list_calendar_events().unwrap_or_default();
+async fn render_calendar_view(state: &WebState) -> String {
+    let events = state.store.list_calendar_events().await.unwrap_or_default();
     let now = Utc::now();
     let mut window_start = now - Duration::hours(12);
     let mut window_end = now + Duration::days(10);
@@ -1211,20 +1226,22 @@ fn render_calendar_view(state: &WebState) -> String {
     )
 }
 
-fn render_firewall_view(state: &WebState, nav: &NavCtx<'_>) -> String {
+async fn render_firewall_view(state: &WebState, nav: &NavCtx<'_>) -> String {
     let mail_alerts = state
         .store
         .list_messages_with_alerts(50)
+        .await
         .unwrap_or_default();
     let cal_alerts: Vec<_> = state
         .store
         .list_calendar_events()
+        .await
         .unwrap_or_default()
         .into_iter()
         .filter(|e| !e.alerts.is_empty())
         .collect();
-    let undos = state.store.list_undo_entries(40).unwrap_or_default();
-    let audits = state.store.recent_audit(50).unwrap_or_default();
+    let undos = state.store.list_undo_entries(40).await.unwrap_or_default();
+    let audits = state.store.recent_audit(50).await.unwrap_or_default();
 
     let mut alert_rows = String::new();
     for m in &mail_alerts {
@@ -1592,7 +1609,7 @@ fn render_shell(
     <div class="sidebar-foot">
       <dl class="rail-meta">
         <div><dt>Accounts</dt><dd class="tab-num">{accounts}</dd></div>
-        <div><dt>Engine</dt><dd>SQLite FTS5</dd></div>
+        <div><dt>Engine</dt><dd>Turso &middot; Local-First</dd></div>
         <div><dt>MCP Schema</dt><dd class="tab-num">{mcp_kb:.2} KB <span class="muted">/ 551 KB</span></dd></div>
         <div><dt>Search Cost</dt><dd class="tab-num">$0 / 1k</dd></div>
       </dl>
@@ -1630,12 +1647,16 @@ async fn handle_approve(
     }
     let theme = Theme::from_param(form.theme.as_deref()).as_str();
     let status = form.status.as_deref().unwrap_or("all");
-    match state.store.approve_outbox(
-        &id,
-        form.digest.as_deref(),
-        form.note.as_deref(),
-        "human-web",
-    ) {
+    match state
+        .store
+        .approve_outbox(
+            &id,
+            form.digest.as_deref(),
+            form.note.as_deref(),
+            "human-web",
+        )
+        .await
+    {
         Ok(_) => Redirect::to(&format!(
             "/?token={}&view=outbox&status={}&theme={}&msg={}",
             url_encode(&state.token),
@@ -1669,6 +1690,7 @@ async fn handle_reject(
     match state
         .store
         .reject_outbox(&id, form.note.as_deref(), "human-web")
+        .await
     {
         Ok(_) => Redirect::to(&format!(
             "/?token={}&view=outbox&status={}&theme={}&msg={}",
@@ -1700,7 +1722,7 @@ async fn handle_undo(
     }
     let view = ActiveView::from_param(form.view.as_deref(), false).as_str();
     let theme = Theme::from_param(form.theme.as_deref()).as_str();
-    match state.store.undo(&tx_id, "human-web") {
+    match state.store.undo(&tx_id, "human-web").await {
         Ok(_) => {
             let mut target = format!(
                 "/?token={}&view={}&theme={}&msg={}",
@@ -1736,7 +1758,7 @@ async fn handle_archive(
     }
     let theme = Theme::from_param(form.theme.as_deref()).as_str();
     let filter = form.filter.as_deref().unwrap_or("all");
-    match state.store.archive_message(&id, "human-web") {
+    match state.store.archive_message(&id, "human-web").await {
         Ok(entry) => {
             let mut target = format!(
                 "/?token={}&view=inbox&filter={}&theme={}&id={}&msg={}&undo_tx={}",
@@ -1778,7 +1800,7 @@ async fn handle_tag(
     }
     let theme = Theme::from_param(form.theme.as_deref()).as_str();
     let filter = form.filter.as_deref().unwrap_or("all");
-    match state.store.tag_message(&id, tag, "human-web") {
+    match state.store.tag_message(&id, tag, "human-web").await {
         Ok(entry) => {
             let mut target = format!(
                 "/?token={}&view=inbox&filter={}&theme={}&id={}&msg={}&undo_tx={}",

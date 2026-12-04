@@ -19,14 +19,13 @@ axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 ego-tree = "0.10"
 encoding_rs = "0.8"
 hex = "0.4"
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
-rusqlite = { version = "0.35", features = ["bundled"] }
 scraper = "0.23"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -36,6 +35,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
 toml = "0.8"
+turso = { version = "0.9.0-pre.8", default-features = false, features = ["fts", "pure-rust-crypto", "sync", "tls-ring"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 

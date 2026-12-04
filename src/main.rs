@@ -24,9 +24,31 @@ use wardbox::web::serve_web;
     about = "Local-first Rust Mail & Calendar daemon, Unix CLI, and prompt-injection-safe MCP gateway"
 )]
 struct Cli {
-    /// Optional path to SQLite database (defaults to ~/.local/share/wardbox/wardbox.db)
+    /// Optional path to local Turso database (defaults to ~/.local/share/wardbox/wardbox.db)
     #[arg(long, global = true)]
     db: Option<PathBuf>,
+
+    /// Optional Turso Cloud remote sync URL (e.g. libsql://... or https://...); omitted = 100% local-first
+    #[arg(long, global = true, env = "WARDBOX_TURSO_URL")]
+    turso_url: Option<String>,
+
+    /// Optional Turso Cloud auth token (used only with --turso-url / WARDBOX_TURSO_URL)
+    #[arg(
+        long,
+        global = true,
+        env = "WARDBOX_TURSO_AUTH_TOKEN",
+        hide_env_values = true
+    )]
+    turso_auth_token: Option<String>,
+
+    /// Optional base64-encoded Turso Cloud remote encryption key (used only with --turso-url)
+    #[arg(
+        long,
+        global = true,
+        env = "WARDBOX_TURSO_ENCRYPTION_KEY",
+        hide_env_values = true
+    )]
+    turso_encryption_key: Option<String>,
 
     /// Optional path to TOML config file (defaults to ~/.config/wardbox/config.toml)
     #[arg(long, global = true)]
@@ -38,12 +60,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run zero-credential security, multilingual FTS5, scheduling & HITL outbox demonstration
+    /// Run zero-credential security, multilingual Turso FTS BM25, scheduling & HITL outbox demonstration
     Demo {
         #[arg(long)]
         json: bool,
     },
-    /// Search local sanitized emails (EN / VI / ZH-CN / ZH-TW via FTS5 trigram + fallback)
+    /// Search local sanitized emails (EN / VI / ZH-CN / ZH-TW via Turso FTS BM25 ngram + fallback)
     Search {
         query: String,
         #[arg(long, default_value_t = 20)]
@@ -210,14 +232,37 @@ enum AuthCommands {
     },
 }
 
-fn open_store(db_opt: Option<&PathBuf>, sample: bool) -> Result<Arc<Store>> {
+struct StoreOpts {
+    db: Option<PathBuf>,
+    turso_url: Option<String>,
+    turso_auth_token: Option<String>,
+    turso_encryption_key: Option<String>,
+}
+
+async fn open_store(opts: &StoreOpts, sample: bool) -> Result<Arc<Store>> {
     if sample {
-        let store = Store::open_in_memory()?;
-        seed_sample_store(&store)?;
+        let store = Store::open_in_memory().await?;
+        seed_sample_store(&store).await?;
         return Ok(Arc::new(store));
     }
-    let path = db_opt.cloned().unwrap_or_else(default_db_path);
-    Ok(Arc::new(Store::open(&path)?))
+    let path = opts.db.clone().unwrap_or_else(default_db_path);
+    if let Some(url) = opts
+        .turso_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Arc::new(
+            Store::open_remote_sync(
+                &path,
+                url,
+                opts.turso_auth_token.as_deref(),
+                opts.turso_encryption_key.as_deref(),
+            )
+            .await?,
+        ));
+    }
+    Ok(Arc::new(Store::open(&path).await?))
 }
 
 fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>> {
@@ -229,10 +274,16 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let store_opts = StoreOpts {
+        db: cli.db,
+        turso_url: cli.turso_url,
+        turso_auth_token: cli.turso_auth_token,
+        turso_encryption_key: cli.turso_encryption_key,
+    };
 
     match cli.command {
         Commands::Demo { json } => {
-            run_demo(json)?;
+            run_demo(json).await?;
         }
         Commands::Search {
             query,
@@ -240,8 +291,8 @@ async fn main() -> Result<()> {
             sample,
             json,
         } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
-            let hits = store.search_messages(&query, limit)?;
+            let store = open_store(&store_opts, sample).await?;
+            let hits = store.search_messages(&query, limit).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&hits)?);
             } else if hits.is_empty() {
@@ -256,8 +307,8 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Thread { id, sample, json } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
-            let msgs = store.get_thread(&id)?;
+            let store = open_store(&store_opts, sample).await?;
+            let msgs = store.get_thread(&id).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&msgs)?);
             } else if msgs.is_empty() {
@@ -282,7 +333,7 @@ async fn main() -> Result<()> {
             sample,
             json,
         } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
+            let store = open_store(&store_opts, sample).await?;
             let start = match from {
                 Some(s) => parse_rfc3339(&s)?,
                 None => Utc::now(),
@@ -291,7 +342,7 @@ async fn main() -> Result<()> {
                 Some(s) => parse_rfc3339(&s)?,
                 None => start + Duration::days(days),
             };
-            let events = store.list_calendar_events()?;
+            let events = store.list_calendar_events().await?;
             let occs = expand_events(&events, start, end);
             if json {
                 println!("{}", serde_json::to_string_pretty(&occs)?);
@@ -325,10 +376,10 @@ async fn main() -> Result<()> {
             sample,
             json,
         } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
+            let store = open_store(&store_opts, sample).await?;
             let start = parse_rfc3339(&from)?;
             let end = parse_rfc3339(&to)?;
-            let events = store.list_calendar_events()?;
+            let events = store.list_calendar_events().await?;
             let report = compute_free_busy(&events, start, end, minutes);
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -359,8 +410,8 @@ async fn main() -> Result<()> {
                 sample,
                 json,
             } => {
-                let store = open_store(cli.db.as_ref(), sample)?;
-                let items = store.list_outbox(status.as_deref())?;
+                let store = open_store(&store_opts, sample).await?;
+                let items = store.list_outbox(status.as_deref()).await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&items)?);
                 } else if items.is_empty() {
@@ -380,8 +431,8 @@ async fn main() -> Result<()> {
                 }
             }
             OutboxCommands::Show { id, sample, json } => {
-                let store = open_store(cli.db.as_ref(), sample)?;
-                let item = store.get_outbox_item(&id)?;
+                let store = open_store(&store_opts, sample).await?;
+                let item = store.get_outbox_item(&id).await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&item)?);
                 } else {
@@ -409,9 +460,10 @@ async fn main() -> Result<()> {
                 sample,
                 json,
             } => {
-                let store = open_store(cli.db.as_ref(), sample)?;
-                let updated =
-                    store.approve_outbox(&id, digest.as_deref(), note.as_deref(), "human-cli")?;
+                let store = open_store(&store_opts, sample).await?;
+                let updated = store
+                    .approve_outbox(&id, digest.as_deref(), note.as_deref(), "human-cli")
+                    .await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&updated)?);
                 } else {
@@ -424,8 +476,10 @@ async fn main() -> Result<()> {
                 sample,
                 json,
             } => {
-                let store = open_store(cli.db.as_ref(), sample)?;
-                let updated = store.reject_outbox(&id, note.as_deref(), "human-cli")?;
+                let store = open_store(&store_opts, sample).await?;
+                let updated = store
+                    .reject_outbox(&id, note.as_deref(), "human-cli")
+                    .await?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&updated)?);
                 } else {
@@ -433,7 +487,7 @@ async fn main() -> Result<()> {
                 }
             }
             OutboxCommands::Ui { port, ring, sample } => {
-                let store = open_store(cli.db.as_ref(), sample)?;
+                let store = open_store(&store_opts, sample).await?;
                 serve_web(store, port, ring).await?;
             }
         },
@@ -442,8 +496,8 @@ async fn main() -> Result<()> {
             sample,
             json,
         } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
-            let entry = store.undo(&tx_id, "human-cli")?;
+            let store = open_store(&store_opts, sample).await?;
+            let entry = store.undo(&tx_id, "human-cli").await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&entry)?);
             } else {
@@ -458,8 +512,8 @@ async fn main() -> Result<()> {
             sample,
             json,
         } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
-            let entries = store.recent_audit(limit)?;
+            let store = open_store(&store_opts, sample).await?;
+            let entries = store.recent_audit(limit).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&entries)?);
             } else {
@@ -508,8 +562,8 @@ async fn main() -> Result<()> {
             account,
             json,
         } => {
-            let store = open_store(cli.db.as_ref(), false)?;
-            let report = import_path_into_store(&store, &path, kind.as_deref(), &account)?;
+            let store = open_store(&store_opts, false).await?;
+            let report = import_path_into_store(&store, &path, kind.as_deref(), &account).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -528,7 +582,7 @@ async fn main() -> Result<()> {
             http,
             token,
         } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
+            let store = open_store(&store_opts, sample).await?;
             if let Some(addr) = http {
                 let bearer = token.unwrap_or_else(generate_bearer_token);
                 serve_http(store, ring, addr, bearer).await?;
@@ -537,7 +591,7 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Ui { sample, port, ring } => {
-            let store = open_store(cli.db.as_ref(), sample)?;
+            let store = open_store(&store_opts, sample).await?;
             serve_web(store, port, ring).await?;
         }
     }

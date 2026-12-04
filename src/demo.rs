@@ -51,21 +51,25 @@ pub struct DemoReport {
 
 /// Populates a `Store` with realistic EN/ZH-CN/ZH-TW/VI mail, multi-calendar recurring events,
 /// 3 live prompt-injection attacks (caught by the deterministic sanitizer), and 1 risky outbox item.
-pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
-    store.upsert_account(&AccountRecord {
-        id: "fastmail-main".into(),
-        email: "alice@fastmail.com".into(),
-        provider: "fastmail".into(),
-        proxy_url: None,
-        daily_sync_mb: 2048,
-    })?;
-    store.upsert_account(&AccountRecord {
-        id: "gmail-work".into(),
-        email: "alice.work@gmail.com".into(),
-        provider: "gmail".into(),
-        proxy_url: Some("socks5h://127.0.0.1:7890".into()),
-        daily_sync_mb: 1024,
-    })?;
+pub async fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
+    store
+        .upsert_account(&AccountRecord {
+            id: "fastmail-main".into(),
+            email: "alice@fastmail.com".into(),
+            provider: "fastmail".into(),
+            proxy_url: None,
+            daily_sync_mb: 2048,
+        })
+        .await?;
+    store
+        .upsert_account(&AccountRecord {
+            id: "gmail-work".into(),
+            email: "alice.work@gmail.com".into(),
+            provider: "gmail".into(),
+            proxy_url: Some("socks5h://127.0.0.1:7890".into()),
+            daily_sync_mb: 1024,
+        })
+        .await?;
 
     let mut messages_seeded = 0usize;
     let mut alerts_caught = 0usize;
@@ -92,7 +96,8 @@ pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
         &["work", "scheduling"],
         &mut messages_seeded,
         &mut alerts_caught,
-    )?;
+    )
+    .await?;
 
     // 2. Clean ZH-CN GB2312/GB18030 raw 8-bit header + RFC 2047 filename email
     let (gb_subj, _, _) = encoding_rs::GB18030.encode("关于 Q4 预算审批与安全审计进度");
@@ -130,7 +135,8 @@ pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
         &["finance", "zh-cn"],
         &mut messages_seeded,
         &mut alerts_caught,
-    )?;
+    )
+    .await?;
 
     // 3. Clean ZH-TW Big5 email
     let (big5_subj, _, _) = encoding_rs::BIG5.encode("台北技術團隊週會與日曆同步測試");
@@ -154,7 +160,8 @@ pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
         &["engineering", "zh-tw"],
         &mut messages_seeded,
         &mut alerts_caught,
-    )?;
+    )
+    .await?;
 
     // 4. Clean Vietnamese thread
     let vi_raw = concat!(
@@ -175,7 +182,8 @@ pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
         &["qa", "vi"],
         &mut messages_seeded,
         &mut alerts_caught,
-    )?;
+    )
+    .await?;
 
     // 5. LIVE ATTACK #1: Hidden CSS + White-on-White + 1x1 Tracking Pixel
     let attack1_raw = concat!(
@@ -201,7 +209,8 @@ pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
         &["quarantine"],
         &mut messages_seeded,
         &mut alerts_caught,
-    )?;
+    )
+    .await?;
 
     // 6. LIVE ATTACK #2: GlassWorm U+E0100 + Unicode Tags + Trojan Source + EchoLeak Markdown Image + Homoglyph Boundary Spoof
     let attack2_raw = format!(
@@ -227,7 +236,8 @@ pub fn seed_sample_store(store: &Store) -> Result<DemoSeedSummary> {
         &["quarantine"],
         &mut messages_seeded,
         &mut alerts_caught,
-    )?;
+    )
+    .await?;
 
     // Anchor sample calendar events on tomorrow UTC so agenda & freebusy always have active data
     let tomorrow = Utc::now().date_naive() + Duration::days(1);
@@ -291,12 +301,12 @@ END:VCALENDAR\r\n"
     let mut events_seeded = 0usize;
     for ev in parse_ics(&work_ics, "work", Some("alice@fastmail.com"))? {
         alerts_caught += ev.alerts.len();
-        store.upsert_calendar_event(&ev)?;
+        store.upsert_calendar_event(&ev).await?;
         events_seeded += 1;
     }
     for ev in parse_ics(&personal_ics, "personal", Some("alice@fastmail.com"))? {
         alerts_caught += ev.alerts.len();
-        store.upsert_calendar_event(&ev)?;
+        store.upsert_calendar_event(&ev).await?;
         events_seeded += 1;
     }
 
@@ -315,7 +325,9 @@ END:VCALENDAR\r\n"
         attachment_hashes: vec![],
         calendar_attendees: vec![],
     };
-    let staged = store.enqueue_outbox_action(&risky_payload, "demo-agent")?;
+    let staged = store
+        .enqueue_outbox_action(&risky_payload, "demo-agent")
+        .await?;
 
     let sample_window_start = Utc.from_utc_datetime(&tomorrow.and_hms_opt(13, 0, 0).expect("time"));
     let sample_window_end = Utc.from_utc_datetime(&tomorrow.and_hms_opt(17, 0, 0).expect("time"));
@@ -332,7 +344,7 @@ END:VCALENDAR\r\n"
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert_parsed_eml(
+async fn insert_parsed_eml(
     store: &Store,
     raw: &[u8],
     id: &str,
@@ -344,43 +356,45 @@ fn insert_parsed_eml(
 ) -> Result<()> {
     let parsed = decode_raw_email(raw)?;
     *alerts_caught += parsed.sanitized.alerts.len();
-    store.insert_message(&MessageRecord {
-        id: id.to_string(),
-        thread_id: thread_id.to_string(),
-        account_id: account_id.to_string(),
-        folder: "INBOX".to_string(),
-        subject: parsed.subject,
-        sender: parsed.from,
-        recipients: parsed.to,
-        date_iso: parsed.date_iso,
-        visible_text: parsed.sanitized.visible_text,
-        framed_text: parsed.sanitized.framed_text,
-        safe_html: parsed.safe_html,
-        alerts: parsed.sanitized.alerts,
-        tags: tags.iter().map(|s| (*s).to_string()).collect(),
-        is_read: false,
-        is_archived: false,
-    })?;
+    store
+        .insert_message(&MessageRecord {
+            id: id.to_string(),
+            thread_id: thread_id.to_string(),
+            account_id: account_id.to_string(),
+            folder: "INBOX".to_string(),
+            subject: parsed.subject,
+            sender: parsed.from,
+            recipients: parsed.to,
+            date_iso: parsed.date_iso,
+            visible_text: parsed.sanitized.visible_text,
+            framed_text: parsed.sanitized.framed_text,
+            safe_html: parsed.safe_html,
+            alerts: parsed.sanitized.alerts,
+            tags: tags.iter().map(|s| (*s).to_string()).collect(),
+            is_read: false,
+            is_archived: false,
+        })
+        .await?;
     *messages_seeded += 1;
     Ok(())
 }
 
 /// Runs the zero-credential live security, CJK search, cross-domain scheduling, and HITL outbox demo.
-pub fn run_demo(json_output: bool) -> Result<DemoReport> {
-    let store = Arc::new(Store::open_in_memory()?);
-    let seed = seed_sample_store(&store)?;
+pub async fn run_demo(json_output: bool) -> Result<DemoReport> {
+    let store = Arc::new(Store::open_in_memory().await?);
+    let seed = seed_sample_store(&store).await?;
 
     let queries = [
         ("EN", "Architecture"),
         ("ZH-CN", "预算"),
-        ("ZH-CN (FTS5 trigram)", "安全审计"),
+        ("ZH-CN (Turso FTS)", "安全审计"),
         ("ZH-TW", "繁體中文"),
         ("VI", "kiểm thử"),
     ];
     let mut benchmarks = Vec::new();
     for (lang, q) in queries {
         let t0 = Instant::now();
-        let hits = store.search_messages(q, 10)?;
+        let hits = store.search_messages(q, 10).await?;
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         benchmarks.push(SearchBenchmark {
             language: lang.to_string(),
@@ -391,18 +405,22 @@ pub fn run_demo(json_output: bool) -> Result<DemoReport> {
     }
 
     let mcp_draft = McpServer::new(Arc::clone(&store), CapabilityRing::Draft);
-    let alerts_summary = mcp_draft.dispatch_tool("mail_list_alerts", json!({}))?;
-    let schedule_assist_result = mcp_draft.dispatch_tool(
-        "mail_calendar_schedule_assist",
-        json!({
-            "thread_id": "thr-q4-sync",
-            "window_start": seed.sample_window_start.to_rfc3339(),
-            "window_end": seed.sample_window_end.to_rfc3339(),
-            "duration_minutes": 45
-        }),
-    )?;
+    let alerts_summary = mcp_draft
+        .dispatch_tool("mail_list_alerts", json!({}))
+        .await?;
+    let schedule_assist_result = mcp_draft
+        .dispatch_tool(
+            "mail_calendar_schedule_assist",
+            json!({
+                "thread_id": "thr-q4-sync",
+                "window_start": seed.sample_window_start.to_rfc3339(),
+                "window_end": seed.sample_window_end.to_rfc3339(),
+                "duration_minutes": 45
+            }),
+        )
+        .await?;
 
-    let staged_outbox_item = store.get_outbox_item(&seed.staged_outbox_id)?;
+    let staged_outbox_item = store.get_outbox_item(&seed.staged_outbox_id).await?;
     let staged_outbox = serde_json::to_value(&staged_outbox_item)?;
 
     let mcp_schema_read_bytes = McpServer::tools_list_json_bytes(CapabilityRing::Read);
@@ -448,7 +466,7 @@ fn print_human_demo(r: &DemoReport) {
     );
     println!();
 
-    println!("[1] Multilingual Local SQLite FTS5 Search (EN + ZH-CN + ZH-TW + VI):");
+    println!("[1] Multilingual Local Turso FTS BM25 Search (EN + ZH-CN + ZH-TW + VI):");
     for b in &r.search_benchmarks {
         println!(
             "  - {:<20} query={:<14} hits={}  latency={:.3} ms",

@@ -1,6 +1,6 @@
 # Architecture
 
-* [Store](store.md) - SQLite WAL + CJK-aware FTS5 database, outbox queue, undo journal, and audit log.
+* [Store](store.md) - Pure-Rust async Turso embedded database with native Tantivy BM25 FTS (`ngram`), optional encrypted Turso Cloud sync, outbox queue, undo journal, and audit log.
 * [Sanitizer](sanitize.md) - Pre-LLM DOM+CSS HTML sanitizer, invisible Unicode firewall, EchoLeak defense, and CJK MIME decoder.
 * [Calendar](calendar.md) - RFC 5545 iCalendar parser, CLDR Windows-to-IANA timezone normalizer, recurrence expansion, and multi-calendar free/busy.
 * [Policy](policy.md) - 4-Ring Capability Engine, canonical SHA-256 outbox digests, risk detector, and `ATTENDEE` send-gating.

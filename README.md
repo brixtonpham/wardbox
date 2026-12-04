@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](#installation)
 [![Unsafe Code: Forbidden](https://img.shields.io/badge/unsafe-0%20%28forbid%29-brightgreen.svg)](#security-architecture)
 
-**Single `5.7 MB` local-first Rust Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway for Claude Code, OpenClaw, Codex, OpenCode, and Cursor — `4.00 KB` full tool schema (`1.59 KB` read-only, `137.8×` smaller than Google's `551 KB`), `$0 / 1k` sub-millisecond local FTS5 search (vs. `$5 / 1k`), immune to the Feb 1, 2027 Workspace REST cutoff, and enforced by a deterministic 4-ring HITL approval outbox.**
+**Single `15.3 MB` pure-Rust local-first Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway for Claude Code, OpenClaw, Codex, OpenCode, and Cursor — powered by embedded Turso (`turso` pure-Rust SQL + native Tantivy BM25 FTS + optional encrypted Turso Cloud sync), `4.01 KB` full tool schema (`1.60 KB` read-only, `137.4×` smaller than Google's `551 KB`), `$0 / 1k` sub-millisecond local CJK/VI/EN search (vs. `$5 / 1k`), immune to the Feb 1, 2027 Workspace REST cutoff, and enforced by a deterministic 4-ring HITL approval outbox.**
 
 ---
 
@@ -31,14 +31,14 @@ Connect any MCP-compatible agent in seconds (defaults to safe `read` ring; pass 
 
 ## 15-Second Zero-Credential Quickstart
 
-Test the prompt-injection firewall, CJK + English local SQLite FTS5 search, recurring calendar conflict resolver, and SHA-256 HITL approval outbox **without connecting any real email credentials**:
+Test the prompt-injection firewall, CJK + Vietnamese + English local Turso FTS BM25 search, recurring calendar conflict resolver, and SHA-256 HITL approval outbox **without connecting any real email credentials**:
 
 ```bash
 # 1. Run the live security & cross-domain scheduling sandbox
 #    Preloaded with EN/ZH/TW mail, recurring invites, and 3 indirect prompt-injection payloads
 wardbox demo
 
-# 2. Query the local CJK-aware SQLite FTS5 index ($0/1k searches)
+# 2. Query the local CJK-aware Turso FTS BM25 index ($0/1k searches)
 wardbox search --sample "invoice"
 
 # 3. Inspect queued outbound actions (canonical SHA-256 digest + risk flags)
@@ -59,7 +59,7 @@ Giving an autonomous coding agent raw access to email and calendar hits two stru
 1. **Cloud Vendor Lock-In & Billing Shocks:** Google's November 2026 Workspace AI Tools Addendum pushes agents off Workspace REST APIs by **February 1, 2027**, bills Scaled Tier MCP calls from request #1 (`$5.00 / 1,000` Gmail searches with zero free MCP quota), injects **`551 KB`** of `tools/list` JSON into context, restricts derived memory retention to 30 days, and partner-gates write tools.
 2. **Prompt-Level Safety Fails Under Autonomy:** Real-world context-compaction wipes, hidden-CSS Gmail attacks, EchoLeak Markdown image exfiltration (`![...](https://...)`), and poisoned `.ics` calendar invites prove that telling an LLM *"ask before sending"* is not a security boundary.
 
-`wardbox` replaces cloud proxies and prompt-level wishes with a single local-first Rust binary (`#![forbid(unsafe_code)]`) speaking standard protocols (**IMAP / SMTP / JMAP / CalDAV**) over a concurrent SQLite WAL store.
+`wardbox` replaces cloud proxies and prompt-level wishes with a single local-first Rust binary (`#![forbid(unsafe_code)]`) speaking standard protocols (**IMAP / SMTP / JMAP / CalDAV**) over a pure-Rust embedded **Turso** store (`turso` + native Tantivy BM25 FTS + optional encrypted Turso Cloud sync via `--turso-url`).
 
 ---
 
@@ -68,10 +68,10 @@ Giving an autonomous coding agent raw access to email and calendar hits two stru
 | Capability | **`wardbox`** | Google Hosted Workspace MCP | `gws` / `gogcli` | `himalaya` + `calendula` | `UCSLabs/mailcraft` |
 |---|---|---|---|---|---|
 | **MCP `tools/list` Schema** | **`<15 KB`** *(arch spec)* | `551 KB` | Removed in `gws` v0.8 / no native MCP in `gogcli` | Stdio MCP (split binaries) | Desktop-coupled |
-| **Search Cost & Recall** | **`$0 / 1k`** *(local SQLite FTS5, unlimited local recall)* | `$5.00 / 1k` searches *(30-day memory limit)* | Hit by Feb 1, 2027 REST cutoff | Local / remote IMAP | Local |
+| **Search Cost & Recall** | **`$0 / 1k`** *(local Turso FTS BM25, unlimited local recall)* | `$5.00 / 1k` searches *(30-day memory limit)* | Hit by Feb 1, 2027 REST cutoff | Local / remote IMAP | Local |
 | **Feb 1, 2027 REST Cutoff** | **Immune** *(IMAP / SMTP / JMAP / CalDAV)* | Mandatory migration | Directly disrupted | Immune | Immune |
 | **Mail + Calendar Unified** | **Yes** *(single binary + cross-domain `mail_calendar_schedule_assist`)* | Separate servers | Separate APIs | Split binaries (`himalaya` vs `calendula`) | Yes |
-| **Multi-Agent Concurrency** | **Yes** *(SQLite WAL + Streamable HTTP daemon)* | Cloud | CLI per call | Per-process | Exclusive single-client lock in headless CLI |
+| **Multi-Agent Concurrency** | **Yes** *(async pure-Rust Turso + Streamable HTTP daemon)* | Cloud | CLI per call | Per-process | Exclusive single-client lock in headless CLI |
 | **4-Ring HITL Outbox & Sanitizer** | **Yes** *(DOM+CSS + Unicode firewall, SHA-256 outbox, undo journal, `ATTENDEE` gate, 0 `EXPUNGE`)* | Partner-gated writes; no sanitizer | Coarse write scopes | `calendula` gates `ATTENDEE`; no HITL outbox/sanitizer | Framing & hidden-text split; no standalone daemon |
 | **Per-Account Proxy & APAC Presets** | **Yes** *(per-account `socks5h://` + 30+ presets incl. 163/QQ/WeCom/Feishu/DingTalk)* | Google-only | Google-only | Proxy support; Coremail quirks | No 163/QQ presets or proxy guide |
 | **License & CLA** | **MIT OR Apache-2.0 (Zero CLA)** | Proprietary SaaS | Apache-2.0 / MIT | Apache-2.0 | MIT/Apache-2.0 + **Commercial CLA v1.1** |
@@ -86,8 +86,8 @@ Giving an autonomous coding agent raw access to email and calendar hits two stru
 flowchart LR
     Agent["AI Agent\n(Claude Code / OpenClaw /\nCodex / OpenCode / Cursor)"]
     Sanitizer["Pre-LLM Sanitizer\nDOM+CSS + Unicode +\nCJK MIME + Boundary Framing"]
-    R1["Ring 1: read (default)\nFTS5 search, sanitized read,\nmulti-cal free/busy"]
-    R2["Ring 2: organize\nReversible tags/archive\n-> SQLite undo_journal\n(NO EXPUNGE ever)"]
+    R1["Ring 1: read (default)\nTurso FTS BM25 search, sanitized read,\nmulti-cal free/busy"]
+    R2["Ring 2: organize\nReversible tags/archive\n-> Turso undo_journal\n(NO EXPUNGE ever)"]
     R3["Ring 3: draft\nEditable drafts &\nattendee-free holds\n(ATTENDEE gated)"]
     R4["Ring 4: dispatch\nImmutable SHA-256 intent\n-> pending_actions outbox"]
     Human["Out-of-Band Human Approval\nCLI `wardbox outbox approve <id>`\nor Ephemeral 127.0.0.1 Console\n(Bearer Token + CSP + iframe sandbox)"]
@@ -100,7 +100,7 @@ flowchart LR
 
 | Ring | Flag | What the Agent Can Do | Hard Structural Guarantees |
 |---|---|---|---|
-| **1. `read`** *(default)* | `--ring read` | Local FTS5 search, read sanitized threads, check multi-calendar free/busy | Zero mutating tools exist in `tools/list` |
+| **1. `read`** *(default)* | `--ring read` | Local Turso FTS BM25 search, read sanitized threads, check multi-calendar free/busy | Zero mutating tools exist in `tools/list` |
 | **2. `organize`** | `--ring organize` | Reversible labels, folders, and archive | Every mutation writes a rollback entry to `undo_journal`; `EXPUNGE` / permanent delete is never exposed |
 | **3. `draft`** | `--ring draft` | Stage email drafts & tentative calendar holds (`mail_calendar_schedule_assist`) | Calendar writes block external `ATTENDEE` dispatch so holds cannot silently email guests |
 | **4. `dispatch`** | `--ring dispatch` | Enqueue outbound send/reply/invite/RSVP intents into `pending_actions` | Stamped with canonical SHA-256 digest (`From`/`To`/`Cc`/`Bcc`/body/attachment hashes) + unknown-recipient, `Bcc`, and high-entropy secret risk warnings; **approval is never an MCP tool** |

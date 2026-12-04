@@ -1,19 +1,22 @@
 ---
 type: Component
-title: Local SQLite WAL & FTS5 Store
-description: Single-file bundled SQLite WAL database providing concurrent multi-agent reads, CJK-aware FTS5 search, outbox persistence, undo journaling, and audit logging.
+title: Local Turso Embedded & Native FTS Store
+description: Pure-Rust async Turso embedded database providing local-first ACID storage, native Tantivy BM25 FTS (ngram tokenizer for CJK/VI/EN), optional encrypted Turso Cloud sync, outbox persistence, undo journaling, and audit logging.
 tags:
   - architecture
   - storage
-  - sqlite
-  - fts5
+  - turso
+  - fts
+  - sync
 keywords:
   - store
-  - sqlite
+  - turso
+  - tantivy
+  - bm25
+  - fts
+  - ngram
   - wal
-  - fts5
-  - trigram
-  - unicode61
+  - cloud sync
   - pending_actions
   - undo_journal
   - audit_log
@@ -23,11 +26,11 @@ covers:
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T08:42:00Z'
+  at: '2026-12-03T18:10:00Z'
 sources:
   - id: wardbox-store
     resource: src/store.rs
-    title: SQLite WAL schema and FTS5 trigram index implementation
+    title: Async Turso schema, native Tantivy FTS index, and optional cloud sync implementation
   - id: wardbox-agents
     resource: AGENTS.md
     title: wardbox repository layout and rules
@@ -38,17 +41,19 @@ sources:
 
 # Overview
 
-`src/store.rs` owns the local-first persistence layer backed by bundled `rusqlite` (`SQLite` in WAL mode) stored by default at `~/.local/share/wardbox/wardbox.db`.[^wardbox-cargo][^wardbox-store] Running SQLite in WAL mode allows multiple coding agents (Claude Code, OpenClaw, Codex, OpenCode, Cursor) to query mail and calendar data concurrently without hitting exclusive single-client file locks.[^wardbox-agents]
+`src/store.rs` owns the local-first async persistence layer backed by pure-Rust **`turso`** (`tursodatabase/turso`, zero C `libsqlite3-sys` dependency) stored by default at `~/.local/share/wardbox/wardbox.db`.[^wardbox-cargo][^wardbox-store] `Store` is `Send + Sync` without any `std::sync::Mutex<Connection>`, letting Axum ([HITL Web Console](/architecture/web.md)) and concurrent coding agents ([MCP Gateway](/architecture/mcp.md)) run async queries and isolated per-transaction connections concurrently.[^wardbox-agents]
 
-For why SQLite WAL + trigram FTS5 was selected over Tantivy or mandatory ONNX embeddings, see [SQLite Trigram FTS5 Default](/decisions/sqlite-trigram-fts5-default.md).
+Optionally, passing `--turso-url` (`WARDBOX_TURSO_URL`), `--turso-auth-token` (`WARDBOX_TURSO_AUTH_TOKEN`), and `--turso-encryption-key` (`WARDBOX_TURSO_ENCRYPTION_KEY`) enables local-first embedded replicas with encrypted Turso Cloud sync (`Store::open_remote_sync`, `sync_pull`, `sync_push`), while keeping zero-config local storage as the default.[^wardbox-store]
+
+For why pure-Rust Turso + native Tantivy BM25 FTS superseded `rusqlite` FTS5, see [Turso Embedded FTS Default](/decisions/turso-embedded-fts-default.md).
 
 # Logical Schema
 
-| Table / Virtual Table | Purpose | Security & Lifecycle Role |
+| Table / Index | Purpose | Security & Lifecycle Role |
 |---|---|---|
 | `accounts` | Configured mail/calendar account metadata and sync state | Never stores raw credentials (resolved via `secret_ref`)[^wardbox-store] |
 | `messages` | Synced and sanitized email headers, metadata, folders/labels, and thread keys | Single source of truth for offline reads and organization[^wardbox-store] |
-| `messages_fts` (`FTS5`) | Full-text index (`tokenize='trigram'`) over `subject`, `sender`, and `body` | Offline `$0 / 1k` search across EN, ZH-CN, ZH-TW, JA, KO, and VI[^wardbox-store] |
+| `idx_messages_fts` (`USING fts`) | Native Turso Tantivy BM25 index (`tokenizer = 'ngram'`, `weights = 'subject=2.0,sender=1.5,visible_text=1.0'`) on `messages` | Automatically maintained inside the same SQL transaction boundary; offline `$0 / 1k` BM25 search across EN, ZH-CN (including 2-char terms), ZH-TW, JA, KO, and VI[^wardbox-store] |
 | `calendar_events` | Normalized RFC 5545 events keyed by `(calendar_id, uid, recurrence_id)` | Feeds deterministic multi-calendar free/busy in [Calendar](/architecture/calendar.md)[^wardbox-store] |
 | `drafts` | Ring 3 (`draft`) editable email drafts | Staged locally without external transmission[^wardbox-store] |
 | `pending_actions` | Immutable HITL outbox intents queued by Ring 4 (`dispatch`) | Stores canonical SHA-256 digest and risk warnings verified by [Policy](/architecture/policy.md) and approved via CLI or [HITL Web Console](/architecture/web.md)[^wardbox-store] |
@@ -57,10 +62,10 @@ For why SQLite WAL + trigram FTS5 was selected over Tantivy or mandatory ONNX em
 
 # Design Constraints
 
-- **No Dual-Index Drift:** All FTS5 indexes live in the same SQLite transaction boundary as `messages`.
+- **Zero Manual Dual-Write FTS Drift:** `idx_messages_fts` is a native Turso index method on `messages` rather than a manually synchronized shadow virtual table; upserts and updates keep search consistent automatically, with a clean substring fallback for 1-character queries or special syntax.
 - **Zero Plaintext Credentials:** Secrets are never persisted inside `wardbox.db`; account credentials are resolved at runtime from `secret_ref` (`env:`, `keyring:`, `file:`) in `src/config.rs`.
-- **Sample Sandbox Isolation:** `wardbox demo` and `wardbox mcp --sample` operate against an isolated temporary/in-memory sandbox store so zero-credential testing never touches real user mail.
+- **Sample Sandbox Isolation:** `wardbox demo` and `wardbox mcp --sample` operate against an isolated in-memory Turso store (`Store::open_in_memory`) so zero-credential testing never touches real user mail.
 
-[^wardbox-store]: SQLite WAL schema and FTS5 trigram index implementation (`src/store.rs`)
+[^wardbox-store]: Async Turso schema, native Tantivy FTS index, and optional cloud sync implementation (`src/store.rs`)
 [^wardbox-agents]: wardbox repository layout and rules (`AGENTS.md`)
 [^wardbox-cargo]: wardbox dependency manifest (`Cargo.toml`)

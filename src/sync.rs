@@ -451,9 +451,9 @@ pub struct ImportReport {
     pub files_scanned: usize,
 }
 
-/// Imports local `.eml` and/or `.ics` files (or a directory tree) into the local SQLite store,
+/// Imports local `.eml` and/or `.ics` files (or a directory tree) into the local Turso store,
 /// running the full CJK MIME decoder, HTML/Unicode sanitizer, and RFC 5545 parser.
-pub fn import_path_into_store(
+pub async fn import_path_into_store(
     store: &Store,
     path: &Path,
     kind_override: Option<&str>,
@@ -466,73 +466,75 @@ pub fn import_path_into_store(
         files_scanned: 0,
     };
 
-    if path.is_dir() {
-        let mut entries: Vec<_> = fs::read_dir(path)?
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
-        entries.sort();
-        for child in entries {
-            let sub = import_path_into_store(store, &child, kind_override, account_id)?;
-            report.emails_imported += sub.emails_imported;
-            report.events_imported += sub.events_imported;
-            report.alerts_caught += sub.alerts_caught;
-            report.files_scanned += sub.files_scanned;
-        }
-        return Ok(report);
-    }
-
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase());
-    let kind = kind_override
-        .map(|k| k.to_ascii_lowercase())
-        .or(ext)
-        .unwrap_or_default();
-
-    match kind.as_str() {
-        "eml" | "mail" | "msg" => {
-            report.files_scanned += 1;
-            let raw = fs::read(path)
-                .with_context(|| format!("failed to read EML file {}", path.display()))?;
-            let parsed = decode_raw_email(&raw)?;
-            let thread_id = parsed
-                .in_reply_to
-                .clone()
-                .unwrap_or_else(|| parsed.message_id.clone());
-            report.alerts_caught += parsed.sanitized.alerts.len();
-            store.insert_message(&MessageRecord {
-                id: parsed.message_id,
-                thread_id,
-                account_id: account_id.to_string(),
-                folder: "INBOX".to_string(),
-                subject: parsed.subject,
-                sender: parsed.from,
-                recipients: parsed.to,
-                date_iso: parsed.date_iso,
-                visible_text: parsed.sanitized.visible_text,
-                framed_text: parsed.sanitized.framed_text,
-                safe_html: parsed.safe_html,
-                alerts: parsed.sanitized.alerts,
-                tags: vec!["imported".to_string()],
-                is_read: false,
-                is_archived: false,
-            })?;
-            report.emails_imported += 1;
-        }
-        "ics" | "ical" => {
-            report.files_scanned += 1;
-            let raw = fs::read_to_string(path)
-                .with_context(|| format!("failed to read ICS file {}", path.display()))?;
-            let events = parse_ics(&raw, account_id, None)?;
-            for ev in events {
-                report.alerts_caught += ev.alerts.len();
-                store.upsert_calendar_event(&ev)?;
-                report.events_imported += 1;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        if current.is_dir() {
+            let mut entries: Vec<_> = fs::read_dir(&current)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .collect();
+            entries.sort();
+            // Push in reverse so lexicographically smallest is popped first.
+            for child in entries.into_iter().rev() {
+                stack.push(child);
             }
+            continue;
         }
-        _ => {}
+
+        let ext = current
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let kind = kind_override
+            .map(|k| k.to_ascii_lowercase())
+            .or(ext)
+            .unwrap_or_default();
+
+        match kind.as_str() {
+            "eml" | "mail" | "msg" => {
+                report.files_scanned += 1;
+                let raw = fs::read(&current)
+                    .with_context(|| format!("failed to read EML file {}", current.display()))?;
+                let parsed = decode_raw_email(&raw)?;
+                let thread_id = parsed
+                    .in_reply_to
+                    .clone()
+                    .unwrap_or_else(|| parsed.message_id.clone());
+                report.alerts_caught += parsed.sanitized.alerts.len();
+                store
+                    .insert_message(&MessageRecord {
+                        id: parsed.message_id,
+                        thread_id,
+                        account_id: account_id.to_string(),
+                        folder: "INBOX".to_string(),
+                        subject: parsed.subject,
+                        sender: parsed.from,
+                        recipients: parsed.to,
+                        date_iso: parsed.date_iso,
+                        visible_text: parsed.sanitized.visible_text,
+                        framed_text: parsed.sanitized.framed_text,
+                        safe_html: parsed.safe_html,
+                        alerts: parsed.sanitized.alerts,
+                        tags: vec!["imported".to_string()],
+                        is_read: false,
+                        is_archived: false,
+                    })
+                    .await?;
+                report.emails_imported += 1;
+            }
+            "ics" | "ical" => {
+                report.files_scanned += 1;
+                let raw = fs::read_to_string(&current)
+                    .with_context(|| format!("failed to read ICS file {}", current.display()))?;
+                let events = parse_ics(&raw, account_id, None)?;
+                for ev in events {
+                    report.alerts_caught += ev.alerts.len();
+                    store.upsert_calendar_event(&ev).await?;
+                    report.events_imported += 1;
+                }
+            }
+            _ => {}
+        }
     }
 
     Ok(report)

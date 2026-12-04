@@ -20,10 +20,10 @@ keywords:
 covers:
   - src/store.rs
   - Cargo.toml
-status: stable
+status: deprecated
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T08:44:00Z'
+  at: '2026-12-03T18:10:00Z'
 sources:
   - id: wardbox-cargo
     resource: Cargo.toml
@@ -34,6 +34,8 @@ sources:
 ---
 
 # Context
+
+> **Superseded (2026-12-03):** Replaced by [Turso Embedded FTS Default](/decisions/turso-embedded-fts-default.md), which eliminates C `rusqlite`/`libsqlite3-sys` in favor of pure-Rust Turso with native transactional Tantivy BM25 FTS (`ngram` tokenizer) and optional encrypted Turso Cloud sync.
 
 Local mail search architectures typically choose among three options:
 - **SQLite FTS5 (`unicode61` alone):** Tiny binary and ACID transactions, but fails on unsegmented Chinese, Japanese, and Korean queries.

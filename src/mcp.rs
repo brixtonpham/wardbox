@@ -43,7 +43,7 @@ impl McpServer {
         let mut tools = vec![
             json!({
                 "name": "mail_search",
-                "description": "Search local sanitized emails via CJK-aware FTS5. Returns snippets and alert counts.",
+                "description": "Search local sanitized emails via CJK-aware Turso FTS BM25. Returns snippets and alert counts.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -218,7 +218,7 @@ impl McpServer {
         serde_json::to_string(&payload).map_or(0, |s| s.len())
     }
 
-    pub fn handle_jsonrpc_request(&self, req: Value) -> Option<Value> {
+    pub async fn handle_jsonrpc_request(&self, req: Value) -> Option<Value> {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -275,7 +275,7 @@ impl McpServer {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match self.dispatch_tool(name, args) {
+                match self.dispatch_tool(name, args).await {
                     Ok(result_val) => Some(json!({
                         "jsonrpc": "2.0",
                         "id": resp_id,
@@ -311,7 +311,7 @@ impl McpServer {
         }
     }
 
-    pub fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
+    pub async fn dispatch_tool(&self, name: &str, args: Value) -> Result<Value> {
         let required = match name {
             "mail_search" | "mail_read_thread" | "mail_list_alerts" | "calendar_agenda"
             | "calendar_freebusy" | "audit_recent" => CapabilityRing::Read,
@@ -327,47 +327,50 @@ impl McpServer {
         enforce_ring(self.ring, required, name)?;
 
         let result = match name {
-            "mail_search" => self.tool_mail_search(&args),
-            "mail_read_thread" => self.tool_mail_read_thread(&args),
-            "mail_list_alerts" => self.tool_mail_list_alerts(&args),
-            "calendar_agenda" => self.tool_calendar_agenda(&args),
-            "calendar_freebusy" => self.tool_calendar_freebusy(&args),
-            "audit_recent" => self.tool_audit_recent(&args),
-            "mail_tag" => self.tool_mail_tag(&args),
-            "mail_archive" => self.tool_mail_archive(&args),
-            "mail_stage_draft" => self.tool_mail_stage_draft(&args),
-            "calendar_tentative_hold" => self.tool_calendar_tentative_hold(&args),
-            "mail_calendar_schedule_assist" => self.tool_schedule_assist(&args),
-            "outbox_enqueue_send" => self.tool_outbox_enqueue_send(&args),
+            "mail_search" => self.tool_mail_search(&args).await,
+            "mail_read_thread" => self.tool_mail_read_thread(&args).await,
+            "mail_list_alerts" => self.tool_mail_list_alerts(&args).await,
+            "calendar_agenda" => self.tool_calendar_agenda(&args).await,
+            "calendar_freebusy" => self.tool_calendar_freebusy(&args).await,
+            "audit_recent" => self.tool_audit_recent(&args).await,
+            "mail_tag" => self.tool_mail_tag(&args).await,
+            "mail_archive" => self.tool_mail_archive(&args).await,
+            "mail_stage_draft" => self.tool_mail_stage_draft(&args).await,
+            "calendar_tentative_hold" => self.tool_calendar_tentative_hold(&args).await,
+            "mail_calendar_schedule_assist" => self.tool_schedule_assist(&args).await,
+            "outbox_enqueue_send" => self.tool_outbox_enqueue_send(&args).await,
             _ => unreachable!(),
         };
 
         let status_label = if result.is_ok() { "ok" } else { "error" };
-        let _ = self.store.append_audit(
-            "mcp",
-            self.ring.as_str(),
-            name,
-            args.get("thread_id")
-                .or_else(|| args.get("message_id"))
-                .or_else(|| args.get("query"))
-                .and_then(Value::as_str)
-                .unwrap_or("-"),
-            json!({ "status": status_label }),
-        );
+        let _ = self
+            .store
+            .append_audit(
+                "mcp",
+                self.ring.as_str(),
+                name,
+                args.get("thread_id")
+                    .or_else(|| args.get("message_id"))
+                    .or_else(|| args.get("query"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-"),
+                json!({ "status": status_label }),
+            )
+            .await;
 
         result
     }
 
-    fn tool_mail_search(&self, args: &Value) -> Result<Value> {
+    async fn tool_mail_search(&self, args: &Value) -> Result<Value> {
         let query = req_str(args, "query")?;
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-        let hits = self.store.search_messages(query, limit)?;
+        let hits = self.store.search_messages(query, limit).await?;
         Ok(json!({ "query": query, "count": hits.len(), "hits": hits }))
     }
 
-    fn tool_mail_read_thread(&self, args: &Value) -> Result<Value> {
+    async fn tool_mail_read_thread(&self, args: &Value) -> Result<Value> {
         let thread_id = req_str(args, "thread_id")?;
-        let msgs = self.store.get_thread(thread_id)?;
+        let msgs = self.store.get_thread(thread_id).await?;
         if msgs.is_empty() {
             bail!("thread `{thread_id}` not found");
         }
@@ -391,12 +394,13 @@ impl McpServer {
         Ok(json!({ "thread_id": msgs[0].thread_id, "messages": rendered }))
     }
 
-    fn tool_mail_list_alerts(&self, args: &Value) -> Result<Value> {
+    async fn tool_mail_list_alerts(&self, args: &Value) -> Result<Value> {
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-        let mail_alerts = self.store.list_messages_with_alerts(limit)?;
+        let mail_alerts = self.store.list_messages_with_alerts(limit).await?;
         let cal_events: Vec<_> = self
             .store
-            .list_calendar_events()?
+            .list_calendar_events()
+            .await?
             .into_iter()
             .filter(|e| !e.alerts.is_empty())
             .collect();
@@ -417,7 +421,7 @@ impl McpServer {
         }))
     }
 
-    fn tool_calendar_agenda(&self, args: &Value) -> Result<Value> {
+    async fn tool_calendar_agenda(&self, args: &Value) -> Result<Value> {
         let days = args.get("days").and_then(Value::as_i64).unwrap_or(7);
         let from = match args.get("from").and_then(Value::as_str) {
             Some(s) => parse_rfc3339_utc(s)?,
@@ -427,7 +431,7 @@ impl McpServer {
             Some(s) => parse_rfc3339_utc(s)?,
             None => from + Duration::days(days),
         };
-        let events = self.store.list_calendar_events()?;
+        let events = self.store.list_calendar_events().await?;
         let occs = expand_events(&events, from, to);
         Ok(json!({
             "from": from.to_rfc3339(),
@@ -437,28 +441,28 @@ impl McpServer {
         }))
     }
 
-    fn tool_calendar_freebusy(&self, args: &Value) -> Result<Value> {
+    async fn tool_calendar_freebusy(&self, args: &Value) -> Result<Value> {
         let from = parse_rfc3339_utc(req_str(args, "from")?)?;
         let to = parse_rfc3339_utc(req_str(args, "to")?)?;
         let min_slot = args
             .get("min_slot_minutes")
             .and_then(Value::as_i64)
             .unwrap_or(30);
-        let events = self.store.list_calendar_events()?;
+        let events = self.store.list_calendar_events().await?;
         let report = compute_free_busy(&events, from, to, min_slot);
         Ok(serde_json::to_value(report)?)
     }
 
-    fn tool_audit_recent(&self, args: &Value) -> Result<Value> {
+    async fn tool_audit_recent(&self, args: &Value) -> Result<Value> {
         let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-        let entries = self.store.recent_audit(limit)?;
+        let entries = self.store.recent_audit(limit).await?;
         Ok(json!({ "count": entries.len(), "entries": entries }))
     }
 
-    fn tool_mail_tag(&self, args: &Value) -> Result<Value> {
+    async fn tool_mail_tag(&self, args: &Value) -> Result<Value> {
         let message_id = req_str(args, "message_id")?;
         let tag = req_str(args, "tag")?;
-        let entry = self.store.tag_message(message_id, tag, "mcp")?;
+        let entry = self.store.tag_message(message_id, tag, "mcp").await?;
         Ok(json!({
             "status": "tagged",
             "tx_id": entry.tx_id,
@@ -467,9 +471,9 @@ impl McpServer {
         }))
     }
 
-    fn tool_mail_archive(&self, args: &Value) -> Result<Value> {
+    async fn tool_mail_archive(&self, args: &Value) -> Result<Value> {
         let message_id = req_str(args, "message_id")?;
-        let entry = self.store.archive_message(message_id, "mcp")?;
+        let entry = self.store.archive_message(message_id, "mcp").await?;
         Ok(json!({
             "status": "archived",
             "tx_id": entry.tx_id,
@@ -478,7 +482,7 @@ impl McpServer {
         }))
     }
 
-    fn tool_mail_stage_draft(&self, args: &Value) -> Result<Value> {
+    async fn tool_mail_stage_draft(&self, args: &Value) -> Result<Value> {
         let account = req_str(args, "account")?.to_string();
         let to = req_str_vec(args, "to")?;
         let subject = req_str(args, "subject")?.to_string();
@@ -496,11 +500,11 @@ impl McpServer {
             body,
             created_at: Utc::now().to_rfc3339(),
         };
-        self.store.create_draft(&draft, "mcp")?;
+        self.store.create_draft(&draft, "mcp").await?;
         Ok(json!({ "status": "draft_staged", "draft": draft }))
     }
 
-    fn tool_calendar_tentative_hold(&self, args: &Value) -> Result<Value> {
+    async fn tool_calendar_tentative_hold(&self, args: &Value) -> Result<Value> {
         let attendees = opt_str_vec(args, "attendees");
         enforce_draft_hold_no_attendees(&attendees)?;
 
@@ -540,7 +544,7 @@ impl McpServer {
             is_external_unaccepted: false,
             alerts: vec![],
         };
-        self.store.upsert_calendar_event(&event)?;
+        self.store.upsert_calendar_event(&event).await?;
         Ok(json!({
             "status": "tentative_hold_staged",
             "attendees_sent": false,
@@ -550,7 +554,7 @@ impl McpServer {
 
     /// Cross-domain scheduling assistant: reads sanitized email thread -> runs deterministic
     /// multi-calendar free/busy -> stages attendee-free tentative hold + draft reply.
-    fn tool_schedule_assist(&self, args: &Value) -> Result<Value> {
+    async fn tool_schedule_assist(&self, args: &Value) -> Result<Value> {
         let thread_id = req_str(args, "thread_id")?;
         let window_start = parse_rfc3339_utc(req_str(args, "window_start")?)?;
         let window_end = parse_rfc3339_utc(req_str(args, "window_end")?)?;
@@ -563,7 +567,7 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or("work");
 
-        let msgs = self.store.get_thread(thread_id)?;
+        let msgs = self.store.get_thread(thread_id).await?;
         if msgs.is_empty() {
             bail!("thread `{thread_id}` not found");
         }
@@ -573,7 +577,7 @@ impl McpServer {
             .and_then(Value::as_str)
             .unwrap_or(&latest.account_id);
 
-        let events = self.store.list_calendar_events()?;
+        let events = self.store.list_calendar_events().await?;
         let fb = compute_free_busy(&events, window_start, window_end, duration_minutes);
 
         let Some(chosen) = fb.free_slots.first() else {
@@ -623,7 +627,7 @@ impl McpServer {
             is_external_unaccepted: false,
             alerts: vec![],
         };
-        self.store.upsert_calendar_event(&hold_event)?;
+        self.store.upsert_calendar_event(&hold_event).await?;
 
         let reply_to = normalize_email_addr(&latest.sender);
         let reply_subject = if latest.subject.to_ascii_lowercase().starts_with("re:") {
@@ -645,7 +649,7 @@ impl McpServer {
             body: draft_body,
             created_at: Utc::now().to_rfc3339(),
         };
-        self.store.create_draft(&draft, "mcp")?;
+        self.store.create_draft(&draft, "mcp").await?;
 
         Ok(json!({
             "status": "scheduled_draft_and_hold",
@@ -663,7 +667,7 @@ impl McpServer {
         }))
     }
 
-    fn tool_outbox_enqueue_send(&self, args: &Value) -> Result<Value> {
+    async fn tool_outbox_enqueue_send(&self, args: &Value) -> Result<Value> {
         let kind_str = req_str(args, "kind")?;
         let kind = match kind_str {
             "send_email" => OutboxActionKind::SendEmail,
@@ -688,7 +692,7 @@ impl McpServer {
             attachment_hashes: opt_str_vec(args, "attachment_hashes"),
             calendar_attendees: opt_str_vec(args, "calendar_attendees"),
         };
-        let pending = self.store.enqueue_outbox_action(&payload, "mcp")?;
+        let pending = self.store.enqueue_outbox_action(&payload, "mcp").await?;
         Ok(json!({
             "status": "pending_human_approval",
             "action_id": pending.id,
@@ -769,7 +773,7 @@ pub async fn serve_stdio(store: Arc<Store>, ring: CapabilityRing) -> Result<()> 
                 continue;
             }
         };
-        if let Some(resp) = server.handle_jsonrpc_request(req) {
+        if let Some(resp) = server.handle_jsonrpc_request(req).await {
             let mut s = serde_json::to_string(&resp)?;
             s.push('\n');
             stdout.write_all(s.as_bytes()).await?;
@@ -843,7 +847,7 @@ async fn handle_http_mcp(
             .into_response();
     }
 
-    match state.server.handle_jsonrpc_request(req) {
+    match state.server.handle_jsonrpc_request(req).await {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -897,9 +901,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn negotiates_supported_protocol_versions() {
-        let store = Arc::new(Store::open_in_memory().unwrap());
+    #[tokio::test]
+    async fn negotiates_supported_protocol_versions() {
+        let store = Arc::new(Store::open_in_memory().await.unwrap());
         let srv = McpServer::new(store, CapabilityRing::Read);
 
         for ver in SUPPORTED_PROTOCOL_VERSIONS {
@@ -910,6 +914,7 @@ mod tests {
                     "method": "initialize",
                     "params": { "protocolVersion": ver }
                 }))
+                .await
                 .unwrap();
             assert_eq!(resp["result"]["protocolVersion"], *ver);
         }

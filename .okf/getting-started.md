@@ -13,7 +13,8 @@ keywords:
   - mcp
   - prompt-injection
   - hitl
-  - sqlite
+  - turso
+  - fts
   - rust
 covers:
   - Cargo.toml
@@ -26,7 +27,7 @@ covers:
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T08:40:00Z'
+  at: '2026-12-03T18:10:00Z'
 sources:
   - id: wardbox-cargo
     resource: Cargo.toml
@@ -44,7 +45,7 @@ sources:
 
 | Module | Concept | Primary Responsibility |
 |---|---|---|
-| `src/store.rs` | [Store](/architecture/store.md) | SQLite WAL + CJK-aware FTS5 (`trigram` + `unicode61`), `pending_actions`, `undo_journal`, `audit_log` |
+| `src/store.rs` | [Store](/architecture/store.md) | Pure-Rust async Turso embedded DB + native Tantivy BM25 FTS (`ngram`), optional encrypted Turso Cloud sync, `pending_actions`, `undo_journal`, `audit_log` |
 | `src/sanitize.rs` | [Sanitizer](/architecture/sanitize.md) | Pre-LLM DOM+CSS firewall, invisible Unicode/homoglyph stripping, EchoLeak killer, CJK MIME decoding |
 | `src/calendar.rs` | [Calendar](/architecture/calendar.md) | RFC 5545 parser, CLDR Windows-to-IANA `TZID` normalization, deterministic `RRULE`/`EXDATE` free/busy |
 | `src/policy.rs` | [Policy](/architecture/policy.md) | 4-Ring Capability Engine (`read`, `organize`, `draft`, `dispatch`), SHA-256 digests, risk warnings, `ATTENDEE` gating |
@@ -58,7 +59,7 @@ sources:
 2. Never bundle a shared Google OAuth Client ID; see [Zero-CASA BYO OAuth](/decisions/zero-casa-byo-oauth.md).
 3. Never expose `EXPUNGE`, permanent delete, or direct unapproved send/RSVP tools in MCP `tools/list`; see [Four-Ring Outbox Security](/decisions/four-ring-outbox-security.md).
 4. Keep default MCP `tools/list` schema strictly under `15 KB`; see [Custom Compact MCP Protocol](/decisions/custom-compact-mcp-protocol.md).
-5. Default local search uses SQLite WAL + FTS5 trigram/CJK without mandatory vector runtimes; see [SQLite Trigram FTS5 Default](/decisions/sqlite-trigram-fts5-default.md).
+5. Default local storage & search uses pure-Rust Turso embedded SQL + native Tantivy BM25 FTS (`ngram`) with optional encrypted Turso Cloud sync and zero mandatory vector runtimes; see [Turso Embedded FTS Default](/decisions/turso-embedded-fts-default.md).
 
 # Verification Commands
 

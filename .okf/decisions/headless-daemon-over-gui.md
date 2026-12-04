@@ -41,7 +41,7 @@ Build `wardbox` strictly as a **single-binary headless Rust daemon, Unix CLI (`-
 # Trade-Offs
 
 - **Post-Ship Cost Reduction:** Eliminates desktop WebView, GPU-UI, and cross-OS installer/notarization churn so maintenance stays focused on IMAP/JMAP/CalDAV protocol compatibility, RFC 5545 recurrence fidelity, and prompt-injection defense.
-- **Multi-Agent Concurrency:** Avoids desktop-coupled single-client file locks; multiple AI agents connect concurrently over SQLite WAL and Streamable HTTP.
+- **Multi-Agent Concurrency:** Avoids desktop-coupled single-client file locks; multiple AI agents connect concurrently over pure-Rust Turso embedded storage and Streamable HTTP.
 - **What Is Deferred:** Rich interactive desktop inbox browsing is out of scope for v0.1; humans inspect drafts and queued actions via [HITL Web Console](/architecture/web.md) or CLI.
 
 [^wardbox-agents]: wardbox repository layout and rules (`AGENTS.md`)

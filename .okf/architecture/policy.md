@@ -42,7 +42,7 @@ See [Four-Ring Outbox Security](/decisions/four-ring-outbox-security.md) for the
 
 | Ring | Enum Variant | Ordering | Allowed Operations |
 |---|---|---|---|
-| `read` | `CapabilityRing::Read` | 0 *(default)* | Local FTS5 search, sanitized thread reads, multi-calendar free/busy |
+| `read` | `CapabilityRing::Read` | 0 *(default)* | Local Turso FTS BM25 search, sanitized thread reads, multi-calendar free/busy |
 | `organize` | `CapabilityRing::Organize` | 1 | Reversible tags, folder moves, and archive with `undo_journal` snapshots (never `EXPUNGE`) |
 | `draft` | `CapabilityRing::Draft` | 2 | Editable email drafts and attendee-free tentative calendar holds |
 | `dispatch` | `CapabilityRing::Dispatch` | 3 | Enqueue immutable outbound intents (`send_email`, `reply_email`, `calendar_invite`, `calendar_rsvp`) into `pending_actions` |

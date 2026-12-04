@@ -48,7 +48,7 @@ All state-changing routes require POST with the per-run bearer token (query para
 | View / Route | Purpose |
 |---|---|
 | `/?view=outbox` (`POST /outbox/{id}/approve`, `/reject`) | Ring 4 HITL approval queue with status filters (`pending`, `approved`, `rejected`, `all`), recipient/Bcc badges, canonical SHA-256 hash verification, and `<iframe sandbox="">` preview |
-| `/?view=inbox` (`POST /inbox/{id}/archive`, `/tag`) | Split-pane mailbox with live SQLite FTS5 CJK/EN search + latency readout, prompt-injection firewall alert banners, and reversible Archive/Tag triage |
+| `/?view=inbox` (`POST /inbox/{id}/archive`, `/tag`) | Split-pane mailbox with live Turso FTS BM25 CJK/EN search + latency readout, prompt-injection firewall alert banners, and reversible Archive/Tag triage |
 | `/?view=calendar` | Expanded 14-day RFC 5545 agenda with CLDR timezone badges, `RECURRENCE-ID` override pills, `.ics` external-invite firewall advisories, and 45-minute Free/Busy available slots |
 | `/?view=firewall` (`POST /undo/{id}`) | Consolidated pre-LLM firewall alerts, 1-click reversible Undo Journal, and local audit log |
 | `/?view=mcp` | 4-Ring Capability Security Matrix, live MCP `tools/list` schema size comparison against Google's 551 KB baseline, and copy-ready stdio configs |

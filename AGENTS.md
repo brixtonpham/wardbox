@@ -8,7 +8,7 @@ Project knowledge lives in `.okf/`. Update it in the same change as the code it 
 
 - `src/main.rs` / `src/lib.rs` — CLI entry point and library root (`#![forbid(unsafe_code)]`)
 - `src/config.rs` — Account config, per-account `socks5h://`/`http://` proxy settings, 30+ global/APAC provider presets, daily sync budgets
-- `src/store.rs` — SQLite WAL + CJK-aware FTS5 (`trigram` + `unicode61`), messages, calendar events, `pending_actions` HITL outbox, `undo_journal`, append-only `audit_log`
+- `src/store.rs` — Pure-Rust async Turso embedded database (`turso`) with native Tantivy BM25 FTS (`USING fts`, `ngram` tokenizer), optional encrypted Turso Cloud sync, messages, calendar events, `pending_actions` HITL outbox, `undo_journal`, append-only `audit_log`
 - `src/sanitize.rs` — Pre-LLM deterministic DOM+CSS HTML sanitizer, invisible Unicode/homoglyph firewall, EchoLeak Markdown image killer, CJK MIME (`encoding_rs` + `mail-parser`) decoder
 - `src/calendar.rs` — RFC 5545 iCalendar parser, CLDR Windows-to-IANA `TZID` normalizer, deterministic `RRULE` / `RECURRENCE-ID` / `EXDATE` expansion & multi-calendar free/busy calculator
 - `src/policy.rs` — 4-Ring Capability Engine (`read` / `organize` / `draft` / `dispatch`), SHA-256 canonical outbox digests, recipient/BCC/secret risk detector, `ATTENDEE` send-gating

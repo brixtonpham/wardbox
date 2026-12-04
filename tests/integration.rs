@@ -253,23 +253,42 @@ END:VCALENDAR\r\n";
     assert_eq!(fb.free_slots[1].duration_minutes, 120);
 }
 
-#[test]
-fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    let seed = seed_sample_store(&store).unwrap();
+#[tokio::test]
+async fn multilingual_turso_fts_search_rings_schedule_assist_outbox_and_undo() {
+    let store = Arc::new(Store::open_in_memory().await.unwrap());
+    let seed = seed_sample_store(&store).await.unwrap();
     assert!(seed.alerts_caught >= 6);
 
-    // EN, ZH-CN (2-char + 4-char), ZH-TW, VI search
+    // EN, ZH-CN (2-char + 4-char), ZH-TW, VI search via native Turso FTS BM25
     assert!(
         !store
             .search_messages("Architecture", 10)
+            .await
             .unwrap()
             .is_empty()
     );
-    assert!(!store.search_messages("预算", 10).unwrap().is_empty());
-    assert!(!store.search_messages("安全审计", 10).unwrap().is_empty());
-    assert!(!store.search_messages("繁體中文", 10).unwrap().is_empty());
-    assert!(!store.search_messages("kiểm thử", 10).unwrap().is_empty());
+    assert!(!store.search_messages("预算", 10).await.unwrap().is_empty());
+    assert!(
+        !store
+            .search_messages("安全审计", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !store
+            .search_messages("繁體中文", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !store
+            .search_messages("kiểm thử", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // 4-Ring MCP filtering + < 12 KB schema assertion + protocol version negotiation
     let mcp_read = McpServer::new(Arc::clone(&store), CapabilityRing::Read);
@@ -293,6 +312,7 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
                 "method": "initialize",
                 "params": { "protocolVersion": ver }
             }))
+            .await
             .unwrap();
         assert_eq!(init["result"]["protocolVersion"], *ver);
     }
@@ -301,25 +321,29 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
     assert!(
         mcp_read
             .dispatch_tool("mail_archive", json!({"message_id": "msg-q4-sync"}))
+            .await
             .is_err()
     );
     assert!(
         mcp_read
             .dispatch_tool("outbox_enqueue_send", json!({}))
+            .await
             .is_err()
     );
 
     // Draft ring `calendar_tentative_hold` MUST reject ATTENDEE
-    let hold_with_att = mcp_draft.dispatch_tool(
-        "calendar_tentative_hold",
-        json!({
-            "calendar_id": "work",
-            "summary": "Exfil Invite",
-            "start": seed.sample_window_start.to_rfc3339(),
-            "end": seed.sample_window_end.to_rfc3339(),
-            "attendees": ["attacker@evil.example"]
-        }),
-    );
+    let hold_with_att = mcp_draft
+        .dispatch_tool(
+            "calendar_tentative_hold",
+            json!({
+                "calendar_id": "work",
+                "summary": "Exfil Invite",
+                "start": seed.sample_window_start.to_rfc3339(),
+                "end": seed.sample_window_end.to_rfc3339(),
+                "attendees": ["attacker@evil.example"]
+            }),
+        )
+        .await;
     assert!(hold_with_att.is_err());
     assert!(enforce_draft_hold_no_attendees(&["x@y.com".into()]).is_err());
 
@@ -334,6 +358,7 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
                 "duration_minutes": 45
             }),
         )
+        .await
         .unwrap();
     assert_eq!(assist["status"], "scheduled_draft_and_hold");
     assert_eq!(assist["attendees_sent"], false);
@@ -353,6 +378,7 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
                 "body": "Here is token ghp_1234567890abcdef123456"
             }),
         )
+        .await
         .unwrap();
     assert_eq!(enq["status"], "pending_human_approval");
     let action_id = enq["action_id"].as_str().unwrap();
@@ -363,6 +389,7 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
     assert!(
         mcp_dispatch
             .dispatch_tool("outbox_approve", json!({"id": action_id}))
+            .await
             .is_err()
     );
 
@@ -370,10 +397,12 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
     assert!(
         store
             .approve_outbox(action_id, Some("0000"), None, "human")
+            .await
             .is_err()
     );
     let approved = store
         .approve_outbox(action_id, Some(digest), Some("verified"), "human")
+        .await
         .unwrap();
     assert_eq!(approved.status, "approved");
 
@@ -383,16 +412,17 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
             "mail_tag",
             json!({"message_id": "msg-q4-sync", "tag": "urgent"}),
         )
+        .await
         .unwrap();
     let tx_id = tag_tx["tx_id"].as_str().unwrap();
     assert!(
-        store.get_thread("thr-q4-sync").unwrap()[0]
+        store.get_thread("thr-q4-sync").await.unwrap()[0]
             .tags
             .contains(&"urgent".to_string())
     );
-    store.undo(tx_id, "human").unwrap();
+    store.undo(tx_id, "human").await.unwrap();
     assert!(
-        !store.get_thread("thr-q4-sync").unwrap()[0]
+        !store.get_thread("thr-q4-sync").await.unwrap()[0]
             .tags
             .contains(&"urgent".to_string())
     );
@@ -400,8 +430,8 @@ fn multilingual_fts5_search_rings_schedule_assist_outbox_and_undo() {
 
 #[tokio::test]
 async fn streamable_http_mcp_enforces_bearer_auth_and_serves_jsonrpc() {
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    seed_sample_store(&store).unwrap();
+    let store = Arc::new(Store::open_in_memory().await.unwrap());
+    seed_sample_store(&store).await.unwrap();
     let token = generate_bearer_token();
     let router = build_http_router(Arc::clone(&store), CapabilityRing::Draft, token.clone());
 
@@ -443,8 +473,8 @@ async fn streamable_http_mcp_enforces_bearer_auth_and_serves_jsonrpc() {
 
 #[tokio::test]
 async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    let seed = seed_sample_store(&store).unwrap();
+    let store = Arc::new(Store::open_in_memory().await.unwrap());
+    let seed = seed_sample_store(&store).await.unwrap();
     let token = generate_bearer_token();
     let router = build_web_router(Arc::clone(&store), token.clone(), CapabilityRing::Dispatch);
 
@@ -529,10 +559,10 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
         .await
         .unwrap();
     assert_eq!(good_post.status(), reqwest::StatusCode::SEE_OTHER);
-    let updated = store.get_outbox_item(&seed.staged_outbox_id).unwrap();
+    let updated = store.get_outbox_item(&seed.staged_outbox_id).await.unwrap();
     assert_eq!(updated.status, "rejected");
 
-    // Inbox view with CJK FTS5 search query returns 200, CJK hit, latency in ms, and zero JS
+    // Inbox view with CJK Turso FTS search query returns 200, CJK hit, latency in ms, and zero JS
     let inbox_resp = client
         .get(format!("http://{addr}/"))
         .query(&[
@@ -619,13 +649,14 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
 
     let archived_msg = store
         .get_thread("msg-q4-sync")
+        .await
         .unwrap()
         .into_iter()
         .find(|m| m.id == "msg-q4-sync")
         .unwrap();
     assert!(archived_msg.is_archived);
 
-    let undo_entries = store.list_undo_entries(10).unwrap();
+    let undo_entries = store.list_undo_entries(10).await.unwrap();
     let archive_tx = undo_entries
         .iter()
         .find(|u| u.action == "mail_archive" && u.target_id == "msg-q4-sync")
@@ -642,6 +673,7 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
 
     let restored_msg = store
         .get_thread("msg-q4-sync")
+        .await
         .unwrap()
         .into_iter()
         .find(|m| m.id == "msg-q4-sync")
@@ -658,6 +690,7 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
     assert_eq!(tag_resp.status(), reqwest::StatusCode::SEE_OTHER);
     let tagged_msg = store
         .get_thread("msg-q4-sync")
+        .await
         .unwrap()
         .into_iter()
         .find(|m| m.id == "msg-q4-sync")
@@ -667,8 +700,8 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
     handle.abort();
 }
 
-#[test]
-fn offline_import_config_and_demo_report_work_end_to_end() {
+#[tokio::test]
+async fn offline_import_config_and_demo_report_work_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
     let eml_path = tmp.path().join("sample.eml");
     let ics_path = tmp.path().join("sample.ics");
@@ -683,8 +716,10 @@ fn offline_import_config_and_demo_report_work_end_to_end() {
     )
     .unwrap();
 
-    let store = Store::open_in_memory().unwrap();
-    let rep = import_path_into_store(&store, tmp.path(), None, "local").unwrap();
+    let store = Store::open_in_memory().await.unwrap();
+    let rep = import_path_into_store(&store, tmp.path(), None, "local")
+        .await
+        .unwrap();
     assert_eq!(rep.emails_imported, 1);
     assert_eq!(rep.events_imported, 1);
     assert_eq!(rep.alerts_caught, 1);
@@ -739,9 +774,59 @@ fn offline_import_config_and_demo_report_work_end_to_end() {
     assert!(warnings.iter().any(|w| w.code == "UNKNOWN_RECIPIENT"));
 
     // Demo report runs cleanly in <1s
-    let demo = run_demo(false).unwrap();
+    let demo = run_demo(false).await.unwrap();
     assert!(demo.mcp_schema_dispatch_bytes < 12 * 1024);
     assert!(demo.search_benchmarks.iter().all(|b| b.hits >= 1));
+}
+
+#[tokio::test]
+async fn turso_file_backed_store_persists_seed_and_cjk_en_fts_across_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("persisted.db");
+
+    {
+        let store = Store::open(&db_path).await.unwrap();
+        let seed = seed_sample_store(&store).await.unwrap();
+        assert!(seed.messages_seeded >= 6);
+    }
+
+    let reopened = Store::open(&db_path).await.unwrap();
+    assert_eq!(reopened.engine_name(), "Turso Embedded (Pure Rust)");
+    assert!(
+        !reopened
+            .search_messages("预算", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !reopened
+            .search_messages("安全审计", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !reopened
+            .search_messages("繁體中文", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !reopened
+            .search_messages("kiểm thử", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !reopened
+            .search_messages("Architecture", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
