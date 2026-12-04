@@ -431,9 +431,21 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>> {
         .with_context(|| format!("invalid RFC3339 timestamp `{s}`"))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .context("failed to initialize async runtime")?;
+    rt.block_on(async move {
+        tokio::spawn(Box::pin(run_cli(cli)))
+            .await
+            .context("CLI worker task panicked")?
+    })
+}
+
+async fn run_cli(cli: Cli) -> Result<()> {
     let config_path = cli.config.unwrap_or_else(default_config_path);
     let store_opts = StoreOpts {
         db: cli.db,

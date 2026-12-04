@@ -3343,8 +3343,8 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(out.stdout, b"ok");
 
-        let mut slow = std::process::Command::new("sh");
-        slow.args(["-c", "sleep 5"]);
+        let mut slow = std::process::Command::new("sleep");
+        slow.arg("5");
         let start = std::time::Instant::now();
         let err = run_command_with_timeout(&mut slow, std::time::Duration::from_millis(150))
             .expect_err("hung subprocess must time out");
