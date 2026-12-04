@@ -35,7 +35,7 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "net", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
-toml = "0.8"
+toml = "1.2"
 turso = { version = "0.9.0-pre.8", default-features = false, features = ["fts", "pure-rust-crypto", "sync", "tls-ring"] }
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
