@@ -17,6 +17,23 @@ run = "cargo test"
 description = "Run fmt, clippy, and tests"
 depends = ["fmt", "lint", "test"]
 
+[tasks.guard]
+description = "Run the CI guard locally: AI attribution, secret scan, OKF validation"
+run = [
+  "scripts/attribution-guard.sh files",
+  "scripts/attribution-guard.sh commits origin/main..HEAD",
+  "gitleaks git --redact --no-banner --exit-code 1 .",
+  "okf validate .okf --strict",
+]
+
+[tasks.pr]
+description = "Push the branch, open a PR from its commits, and enable squash auto-merge"
+run = [
+  "git push -u origin HEAD",
+  "gh pr create --fill",
+  "gh pr merge --auto --squash --delete-branch",
+]
+
 [tasks.demo]
 description = "Run zero-credential sample prompt-injection and scheduling demo"
 run = "cargo run -- demo"
