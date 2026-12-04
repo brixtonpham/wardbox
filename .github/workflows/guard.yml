@@ -1,0 +1,74 @@
+name: Guard
+
+# Repository hygiene gate. Required on main by the "main: merge only on green
+# aggregate and guard" ruleset. Kept apart from CI so that editing a PR title
+# or body re-runs only these cheap checks, not the full Rust matrix.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # Pinned by version and SHA-256 of the linux release archive. Dependabot
+      # does not track these; bump both values together.
+      GITLEAKS_VERSION: "8.30.1"
+      GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+      OKF_VERSION: "0.2.2"
+      OKF_SHA256: "c81f81f3d60aaf85100343efd389ed0c6fedcbe217946e58bf22f34cea99bcd1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Attribution in tracked files
+        run: scripts/attribution-guard.sh files
+
+      - name: Attribution in commits and PR text
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            scripts/attribution-guard.sh commits "$BASE_SHA..$HEAD_SHA"
+            printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" | scripts/attribution-guard.sh text
+          else
+            scripts/attribution-guard.sh commits "HEAD^!"
+          fi
+
+      - name: Install gitleaks and okf (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/bin"
+          mkdir -p "$bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar -xzf gitleaks.tgz -C "$bin" gitleaks
+          curl -fsSLo okf.tgz "https://github.com/samhvw8/okf/releases/download/v${OKF_VERSION}/okf-v${OKF_VERSION}-linux-amd64.tar.gz"
+          echo "${OKF_SHA256}  okf.tgz" | sha256sum -c -
+          tar -xzf okf.tgz -C "$bin" okf
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Secret scan (full history)
+        run: gitleaks git --redact --no-banner --exit-code 1 .
+
+      - name: OKF bundle validation
+        run: okf validate .okf --strict
