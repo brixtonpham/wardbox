@@ -1,0 +1,68 @@
+name: Tag Release
+
+# Turns a merged version bump into a release with no manual tagging:
+# a PR that changes `version` in Cargo.toml merges to main, this workflow sees
+# that vX.Y.Z has no tag yet, tags the merge commit, and dispatches
+# release.yml for it. A push that leaves the version alone is a no-op.
+#
+# A merge made by GITHUB_TOKEN (e.g. Dependabot auto-merge) starts no workflow,
+# so a version bump must be merged by a person (or auto-merge a person
+# enabled). Run this workflow by hand to tag the current main if needed.
+
+on:
+  push:
+    branches: [main]
+    paths: [Cargo.toml]
+  workflow_dispatch:
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  tag:
+    name: Tag and dispatch release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether the Cargo.toml version needs a tag
+        id: decide
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "wardbox") | .version')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "unexpected version: $version"; exit 1; }
+          tag="v$version"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag already exists; nothing to release"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Tag the main commit
+        if: steps.decide.outputs.tag != ''
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "wardbox $TAG"
+          git push origin "refs/tags/$TAG"
+
+      - name: Dispatch release.yml
+        if: steps.decide.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: gh workflow run release.yml --ref main -f tag="$TAG"
