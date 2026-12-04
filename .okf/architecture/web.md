@@ -25,7 +25,7 @@ covers:
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T17:25:00Z'
+  at: '2026-12-04T09:00:00Z'
 sources:
   - id: wardbox-agents
     resource: AGENTS.md
@@ -47,11 +47,11 @@ All state-changing routes require POST with the per-run bearer token (query para
 
 | View / Route | Purpose |
 |---|---|
-| `/?view=outbox` (`POST /outbox/{id}/approve`, `/reject`) | Ring 4 HITL approval queue with status filters (`pending`, `approved`, `rejected`, `all`), recipient/Bcc badges, canonical SHA-256 hash verification, and `<iframe sandbox="">` preview |
+| `/?view=outbox` (`POST /outbox/{id}/approve`, `/reject`) | Ring 4 HITL approval queue with status filters (`all`, `pending`, `approved`, `dispatched`, `rejected`), distinct `dispatched` status badge, recipient/Bcc badges, canonical SHA-256 hash verification, and `<iframe sandbox="">` preview |
 | `/?view=inbox` (`POST /inbox/{id}/archive`, `/tag`) | Split-pane mailbox with live Turso FTS BM25 CJK/EN search + latency readout, prompt-injection firewall alert banners, and reversible Archive/Tag triage |
 | `/?view=calendar` | Expanded 14-day RFC 5545 agenda with CLDR timezone badges, `RECURRENCE-ID` override pills, `.ics` external-invite firewall advisories, and 45-minute Free/Busy available slots |
 | `/?view=firewall` (`POST /undo/{id}`) | Consolidated pre-LLM firewall alerts, 1-click reversible Undo Journal, and local audit log |
-| `/?view=mcp` | 4-Ring Capability Security Matrix, live MCP `tools/list` schema size comparison against Google's 551 KB baseline, and copy-ready stdio configs |
+| `/?view=mcp` | 4-Ring Capability Security Matrix, live MCP `tools/list` schema size comparison against Google's 551 KB baseline, universal client integration cards (Claude Code/Desktop, Gemini CLI/Antigravity `agy`, Codex, ChatGPT/Claude.ai Remote OAuth 2.1, OpenCode/Cursor/OpenClaw), `fnox` Secret Vault quick-start, and Live Sync & Dispatch CLI reference |
 | `GET /preview/{id}` | Sandboxed `ammonia`-cleaned HTML preview rendered inside `<iframe sandbox="">` |
 
 # Hardening Controls

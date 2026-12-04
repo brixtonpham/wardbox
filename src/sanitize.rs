@@ -803,6 +803,11 @@ fn decode_legacy_rfc2047_in_headers(header_text: &str) -> String {
     .into_owned()
 }
 
+/// Convenience alias for `decode_raw_email` (parses RFC 5322 / MIME and runs the full Pre-LLM Firewall).
+pub fn parse_and_sanitize_eml(raw: &[u8]) -> Result<ParsedEmail> {
+    decode_raw_email(raw)
+}
+
 /// Decodes a raw RFC 5322 / MIME email with CJK hardening and runs the full deterministic
 /// DOM+CSS + invisible Unicode + EchoLeak sanitization pipeline.
 pub fn decode_raw_email(raw: &[u8]) -> Result<ParsedEmail> {

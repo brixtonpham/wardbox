@@ -1245,6 +1245,61 @@ impl Store {
         self.get_outbox_item(id).await
     }
 
+    /// Transitions a human-approved outbox item to `dispatched` after transport succeeds,
+    /// re-verifying SHA-256 canonical integrity and appending to the audit log.
+    pub async fn mark_outbox_dispatched(
+        &self,
+        id: &str,
+        transport_info: &str,
+        actor: &str,
+    ) -> Result<PendingAction> {
+        let item = self.get_outbox_item(id).await?;
+        if item.status != "approved" {
+            bail!(
+                "outbox item `{id}` must be `approved` before marking dispatched (current status: `{}`)",
+                item.status
+            );
+        }
+        let recomputed = item.payload.canonical_sha256();
+        if recomputed != item.sha256_digest {
+            bail!(
+                "integrity check failed for `{id}`: stored digest {} != recomputed {}",
+                item.sha256_digest,
+                recomputed
+            );
+        }
+        let now = Utc::now().to_rfc3339();
+        let combined_note = match item.decision_note.as_deref().map(str::trim) {
+            Some(prev) if !prev.is_empty() => format!("{prev} | dispatched: {transport_info}"),
+            _ => format!("dispatched: {transport_info}"),
+        };
+        self.conn
+            .execute(
+                "UPDATE pending_actions SET status = 'dispatched', decided_at = ?1, decision_note = ?2 WHERE id = ?3",
+                params![now.clone(), combined_note, id],
+            )
+            .await?;
+        self.conn
+            .execute(
+                "INSERT INTO audit_log (ts, actor, ring, action, target, detail_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    now,
+                    actor,
+                    "human",
+                    "outbox_dispatch",
+                    id,
+                    serde_json::json!({
+                        "sha256": item.sha256_digest,
+                        "transport": transport_info,
+                    })
+                    .to_string()
+                ],
+            )
+            .await?;
+        self.get_outbox_item(id).await
+    }
+
     pub async fn append_audit(
         &self,
         actor: &str,

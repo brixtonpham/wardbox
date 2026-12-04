@@ -6,13 +6,28 @@ English | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](#installation)
 [![Unsafe Code: Forbidden](https://img.shields.io/badge/unsafe-0%20%28forbid%29-brightgreen.svg)](#security-architecture)
 
-**Single `15.3 MB` pure-Rust local-first Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway for Claude Code, OpenClaw, Codex, OpenCode, and Cursor — powered by embedded Turso (`turso` pure-Rust SQL + native Tantivy BM25 FTS + optional encrypted Turso Cloud sync), `4.01 KB` full tool schema (`1.60 KB` read-only, `137.4×` smaller than Google's `551 KB`), `$0 / 1k` sub-millisecond local CJK/VI/EN search (vs. `$5 / 1k`), immune to the Feb 1, 2027 Workspace REST cutoff, and enforced by a deterministic 4-ring HITL approval outbox.**
+**Pure-Rust local-first Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway for Claude Code, Claude Desktop, Gemini CLI, Antigravity (`agy`), Codex, OpenCode, Cursor, OpenClaw, and ChatGPT/Claude.ai Remote Connectors — powered by embedded Turso (`turso` pure-Rust SQL + native Tantivy BM25 FTS + optional encrypted Turso Cloud sync), built-in MCP OAuth 2.1, `fnox` secret vault support, live IMAP/JMAP/CalDAV sync & SMTP/JMAP dispatch, `4.01 KB` full tool schema (`1.60 KB` read-only, `137.4×` smaller than Google's `551 KB`), `$0 / 1k` sub-millisecond local CJK/VI/EN search (vs. `$5 / 1k`), immune to the Feb 1, 2027 Workspace REST cutoff, and enforced by a deterministic 4-ring HITL approval outbox.**
 
 ---
 
-## Drop-In MCP Config (5 Lines)
+## One-Command AI Client Setup (`wardbox integrate`)
 
-Connect any MCP-compatible agent in seconds (defaults to safe `read` ring; pass `--sample` for a zero-credential sandbox):
+Connect any MCP client in one command (safely merges ONLY the `wardbox` entry without clobbering sibling MCP servers; add `--with-fnox` to wrap with `fnox exec --`):
+
+```bash
+# Preview all 10 supported targets (claude-code, claude-desktop, gemini-cli, agy, codex, opencode, cursor, openclaw, chatgpt, fnox)
+wardbox integrate all --ring read
+
+# Safe-merge directly into your client config
+wardbox integrate claude-code --ring draft --with-fnox --write
+wardbox integrate gemini-cli  --ring read  --with-fnox --write
+wardbox integrate codex       --ring draft --with-fnox --write
+
+# Or start Remote MCP with built-in OAuth 2.1 (RFC 9728 / 8414 / 7591 DCR / PKCE S256) for ChatGPT & Claude.ai
+wardbox mcp --ring read --http 127.0.0.1:8787 --public-url https://<your-tunnel>
+```
+
+Or drop a 5-line stdio snippet into `.mcp.json` (defaults to safe `read` ring; pass `--sample` for a zero-credential sandbox):
 
 ```json
 {
@@ -25,7 +40,7 @@ Connect any MCP-compatible agent in seconds (defaults to safe `read` ring; pass 
 }
 ```
 
-> Copy-paste configs for **Claude Code**, **OpenClaw**, **Codex**, **OpenCode**, and **Cursor** — plus the BYO Google Cloud OAuth guide and per-account `socks5h://` Clash/mihomo proxy setup — live in [`docs/mcp-configs.md`](docs/mcp-configs.md).
+> Copy-paste configs for all 10 targets, ChatGPT/Claude.ai Remote OAuth 2.1 over Cloudflare Tunnel / Tailscale Funnel, `fnox` vault setup, BYO Google Cloud OAuth loopback, and per-account `socks5h://` Clash/mihomo proxy routing live in [`docs/mcp-configs.md`](docs/mcp-configs.md).
 
 ---
 
@@ -111,8 +126,8 @@ flowchart LR
 - **Invisible Unicode & Homoglyph Defense:** Strips Unicode Tags (`U+E0000..=U+E007F`), Variation Selectors (`U+E0100..=U+E01EF`), zero-width characters, and bidi overrides; wraps untrusted payloads in `<<untrusted ...>>` boundaries with CJK fullwidth homoglyph escaping and emits structured `sanitization_alert` flags.
 - **CJK MIME & APAC Provider Compatibility:** Pre-parse `encoding_rs` layer promotes `gb2312`/`gbk`/`x-gbk` to `GB18030` and handles `Big5` + RFC 2047 `filename` headers; provider profiles bake in Coremail RFC 2971 `IMAP ID`, `SASL-IR` fallback, `mUTF-7` folder decoding, and Feishu/DingTalk CalDAV quirks.
 - **Deterministic Calendar Engine:** Parses RFC 5545 `.ics` payloads with CLDR Windows-to-IANA `TZID` normalization and deterministic `RRULE` / `RECURRENCE-ID` / `EXDATE` expansion.
-- **Zero Plaintext Secrets:** `config.toml` rejects raw passwords/tokens on load — credentials must be referenced via `env:`, `keyring:`, or `file:` (`secrecy` + `zeroize`), and `wardbox` never bundles a shared Google OAuth Client ID (zero CASA Tier 2 cost).
-- **Memory Safety:** `#![forbid(unsafe_code)]` crate-wide.
+- **Zero Plaintext Secrets (`fnox` Ready):** `config.toml` rejects raw passwords/tokens on load — credentials must be referenced via `fnox:<KEY>`, `env:`, `keyring:`, or `file:` (`secrecy` + `zeroize`), scaffoldable via `wardbox auth fnox-init`, and `wardbox` never bundles a shared Google OAuth Client ID (zero CASA Tier 2 cost).
+- **Memory Safety:** `#![forbid(unsafe_code)]` crate-wide with pure-Rust TLS (`rustls`, zero OpenSSL/`native-tls`).
 
 ---
 
@@ -146,15 +161,30 @@ mise use -g github:brixtonpham/wardbox
 
 ---
 
-## Connecting Real Accounts
+## Connecting Real Accounts, Live Sync & Dispatch
 
-1. **Zero-CASA standard providers (fastest):** Fastmail (JMAP + CalDAV), Stalwart (JMAP + CalDAV), Apple iCloud (app-specific password), Proton Mail Bridge (`127.0.0.1` loopback), or 163 / QQ / WeCom / Feishu / DingTalk.
-2. **Gmail / Google Workspace (BYO GCP OAuth at `$0/yr`):**
+1. **Zero-plaintext secret vault with `fnox`:**
+   ```bash
+   wardbox auth fnox-init --provider keychain
+   fnox set WARDBOX_FASTMAIL_TOKEN
+   ```
+   Reference secrets in `~/.config/wardbox/config.toml` via `fnox:<KEY>` (or `env:`, `keyring:`, `file:`).
+2. **Zero-CASA standard providers (fastest):** Fastmail (JMAP + CalDAV), Stalwart (JMAP + CalDAV), Apple iCloud (app-specific password), Proton Mail Bridge (`127.0.0.1` loopback), or 163 / QQ / WeCom / Feishu / DingTalk.
+3. **Gmail / Google Workspace (BYO GCP OAuth loopback at `$0/yr`):**
    ```bash
    wardbox auth google --setup
+   wardbox auth google \
+     --client-id-ref fnox:WARDBOX_GOOGLE_CLIENT_ID \
+     --client-secret-ref fnox:WARDBOX_GOOGLE_CLIENT_SECRET \
+     --save-to-fnox WARDBOX_GOOGLE_REFRESH_TOKEN
    ```
-   Follow the printed 6-step guide (including flipping the OAuth Consent Screen to **In Production** to eliminate the 7-day `invalid_grant` expiry trap without paying CASA Tier 2 fees).
-3. **Hybrid proxy routing:** Set `proxy_url = "socks5h://127.0.0.1:7890"` only on the accounts that need it in `~/.config/wardbox/config.toml`; `127.0.0.1` / `localhost` OAuth callbacks and Proton Bridge always bypass the proxy automatically. See [`docs/mcp-configs.md`](docs/mcp-configs.md) for complete examples.
+   Flip the OAuth Consent Screen to **In Production** to eliminate the 7-day `invalid_grant` expiry trap without paying CASA Tier 2 fees.
+4. **Live IMAP / JMAP / CalDAV sync & SMTP / JMAP outbox dispatch:**
+   ```bash
+   fnox exec -- wardbox sync --folder INBOX --limit 50
+   fnox exec -- wardbox outbox approve <id> --dispatch
+   ```
+5. **Hybrid proxy routing:** Set `proxy_url = "socks5h://127.0.0.1:7890"` only on the accounts that need it in `~/.config/wardbox/config.toml`; `127.0.0.1` / `localhost` OAuth callbacks and Proton Bridge always bypass the proxy automatically. See [`docs/mcp-configs.md`](docs/mcp-configs.md) for complete examples.
 
 ---
 

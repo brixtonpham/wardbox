@@ -6,13 +6,28 @@
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](#安装)
 [![Unsafe Code: Forbidden](https://img.shields.io/badge/unsafe-0%20%28forbid%29-brightgreen.svg)](#安全架构)
 
-**专为 Claude Code、OpenClaw、Codex、OpenCode 与 Cursor 打造的本地优先 Rust 邮件 + 日历守护进程、Unix CLI（`--json`）与防提示词注入 MCP 网关：`<15 KB` 精简工具 Schema（对比 Google 官方 `551 KB`）、纯 Rust Turso 嵌入式数据库 + 原生 Tantivy BM25 全文检索 `$0 / 千次`（对比 `$5 / 千次`）、支持可选端到端加密 Turso Cloud 同步、不受 2027-02-01 Google REST API 断供影响，内置确定性 4 环人工审批发件箱与单账号独立代理。**
+**专为 Claude Code、Claude Desktop、Gemini CLI、Antigravity（`agy`）、Codex、OpenCode、Cursor、OpenClaw 与 ChatGPT / Claude.ai 远程连接器打造的本地优先 Rust 邮件 + 日历守护进程、Unix CLI（`--json`）与防提示词注入 MCP 网关：内置标准 MCP OAuth 2.1 授权服务、`fnox` 密钥保险库集成、真实 IMAP/JMAP/CalDAV 同步与 SMTP/JMAP 外发、`<15 KB` 精简工具 Schema（对比 Google 官方 `551 KB`）、纯 Rust Turso 嵌入式数据库 + 原生 Tantivy BM25 全文检索 `$0 / 千次`（对比 `$5 / 千次`）、不受 2027-02-01 Google REST API 断供影响，并内置确定性 4 环人工审批发件箱与单账号独立代理。**
 
 ---
 
-## 5 行 MCP 配置即插即用
+## 一键接入所有 AI 客户端（`wardbox integrate`）
 
-默认以只读 `read` 环启动；加上 `--sample` 可在**零真实邮箱凭证**下立即体验沙盒：
+无需手改配置，`wardbox integrate` 支持全部 10 个目标（`claude-code`、`claude-desktop`、`gemini-cli`、`agy`、`codex`、`opencode`、`cursor`、`openclaw`、`chatgpt`、`fnox`），安全合并 `wardbox` 节点且不覆盖其他 MCP 服务；加 `--with-fnox` 可自动用 `fnox exec --` 包装密钥：
+
+```bash
+# 查看全部 10 个客户端与工具接入摘要
+wardbox integrate all --ring read
+
+# 一键安全写入现有 JSON / TOML 配置（自动保留其他 MCP Server）
+wardbox integrate claude-code --ring draft --with-fnox --write
+wardbox integrate gemini-cli  --ring read  --with-fnox --write
+wardbox integrate codex       --ring draft --with-fnox --write
+
+# 启动内置 OAuth 2.1（RFC 9728 / 8414 / 7591 DCR / PKCE S256）供 ChatGPT / Claude.ai 远程接入
+wardbox mcp --ring read --http 127.0.0.1:8787 --public-url https://<your-tunnel>
+```
+
+也可直接粘贴 5 行 stdio 配置（默认只读 `read` 环；加上 `--sample` 可在**零真实邮箱凭证**下体验沙盒）：
 
 ```json
 {
@@ -25,7 +40,7 @@
 }
 ```
 
-> **Claude Code、OpenClaw、Codex、OpenCode、Cursor** 完整配置、BYO Google Cloud OAuth（解决 7 天 `invalid_grant` 失效坑）以及 **Gmail + 163/QQ 混合单账号代理配置**，请查看 [`docs/mcp-configs.md`](docs/mcp-configs.md)。
+> 全部 10 个客户端配置、ChatGPT / Claude.ai 远程 OAuth 2.1（Cloudflare Tunnel / Tailscale Funnel）、`fnox` 密钥保险库、BYO Google Cloud OAuth 本地回环授权与 **Gmail + 163/QQ 混合单账号代理配置**，请查看 [`docs/mcp-configs.md`](docs/mcp-configs.md)。
 
 ---
 
@@ -95,7 +110,7 @@ wardbox mcp --sample --ring draft
 
 - **真实 DOM + 内联 CSS 净化**：基于 `scraper` + `ammonia` 剥离 `display:none`、`visibility:hidden`、`opacity:0`、`font-size:0`、白字白底、HTML 注释、远程追踪像素，以及 EchoLeak 风格 Markdown 外链图片（`![...](https://...)` 防止 GET 数据外泄）。
 - **不可见 Unicode 与同形字防御**：剔除 Unicode Tags（`U+E0000..=U+E007F`）、变体选择符（`U+E0100..=U+E01EF`）、零宽字符与双向控制符，使用防全角同形字逃逸的 `<<untrusted ...>>` 边界包裹正文并输出 `sanitization_alert` 告警字段。
-- **零明文密钥落盘**：`config.toml` 拒绝明文密码/Token，仅接受 `env:` / `keyring:` / `file:` 引用，且绝不内置共享 Google OAuth Client ID（规避每年 `$499–$4,500` 的 CASA Tier 2 审计费用）。
+- **零明文密钥落盘（原生支持 `fnox`）**：`config.toml` 拒绝明文密码/Token，仅接受 `fnox:<KEY>` / `env:` / `keyring:` / `file:` 引用（可用 `wardbox auth fnox-init` 一键生成 `fnox.toml`），且绝不内置共享 Google OAuth Client ID（规避每年 `$499–$4,500` 的 CASA Tier 2 审计费用）。
 
 ---
 
@@ -122,10 +137,17 @@ daily_sync_mb = 512
 secret_ref = "env:WARDBOX_163_AUTH_CODE"
 ```
 
-如需接入 Gmail BYO OAuth，直接运行向导查看 6 步配置说明（含「将 Consent Screen 切换为 **In Production** 以避免 7 天 `invalid_grant` 失效」的关键步骤）：
+如需接入 Gmail BYO OAuth、实时 IMAP/JMAP/CalDAV 同步与人工审批后 SMTP/JMAP 外发：
 
 ```bash
+# 1. 生成 fnox.toml 并通过本地 PKCE 回环获取并安全存储 Google Refresh Token
+wardbox auth fnox-init --provider keychain
 wardbox auth google --setup
+wardbox auth google --client-id-ref fnox:WARDBOX_GOOGLE_CLIENT_ID --client-secret-ref fnox:WARDBOX_GOOGLE_CLIENT_SECRET --save-to-fnox WARDBOX_GOOGLE_REFRESH_TOKEN
+
+# 2. 执行实时 IMAP / JMAP / CalDAV 同步，并在 SHA-256 审批后通过 SMTP / JMAP 外发
+fnox exec -- wardbox sync --folder INBOX --limit 50
+fnox exec -- wardbox outbox approve <id> --dispatch
 ```
 
 ---

@@ -353,6 +353,7 @@ async fn handle_dashboard(
     let status_filter = match q.status.as_deref() {
         Some("pending") => "pending",
         Some("approved") => "approved",
+        Some("dispatched") => "dispatched",
         Some("rejected") => "rejected",
         _ => "all",
     };
@@ -446,6 +447,10 @@ async fn render_outbox_view(
     let total_count = all_outbox.len();
     let pending_count = all_outbox.iter().filter(|i| i.status == "pending").count();
     let approved_count = all_outbox.iter().filter(|i| i.status == "approved").count();
+    let dispatched_count = all_outbox
+        .iter()
+        .filter(|i| i.status == "dispatched")
+        .count();
     let rejected_count = all_outbox.iter().filter(|i| i.status == "rejected").count();
 
     let filtered: Vec<_> = all_outbox
@@ -458,6 +463,7 @@ async fn render_outbox_view(
         ("all", "All", total_count),
         ("pending", "Pending", pending_count),
         ("approved", "Approved", approved_count),
+        ("dispatched", "Dispatched", dispatched_count),
         ("rejected", "Rejected", rejected_count),
     ] {
         let active = if nav.status == key {
@@ -485,6 +491,7 @@ async fn render_outbox_view(
             let status_badge = match item.status.as_str() {
                 "pending" => r#"<span class="badge badge-high">pending</span>"#,
                 "approved" => r#"<span class="badge badge-safe">approved</span>"#,
+                "dispatched" => r#"<span class="badge badge-dispatched">dispatched</span>"#,
                 "rejected" => r#"<span class="badge badge-crit">rejected</span>"#,
                 _ => r#"<span class="badge badge-neutral">unknown</span>"#,
             };
@@ -1427,35 +1434,79 @@ fn render_mcp_view(state: &WebState) -> String {
     }
 
     let claude_cfg = html_escape(
-        r#"{
-  "mcpServers": {
-    "wardbox": {
-      "command": "wardbox",
-      "args": ["mcp", "--ring", "read"]
-    }
-  }
-}"#,
+        "# Auto-merge into project .mcp.json or Claude Desktop config\n\
+         wardbox integrate claude-code --ring read --write\n\
+         wardbox integrate claude-desktop --ring read --with-fnox --write\n\n\
+         {\n\
+           \"mcpServers\": {\n\
+             \"wardbox\": { \"command\": \"wardbox\", \"args\": [\"mcp\", \"--ring\", \"read\"] }\n\
+           }\n\
+         }",
     );
 
-    let http_cfg = html_escape(
-        "# Start Streamable HTTP MCP gateway on 127.0.0.1 with bearer token\n\
-         wardbox mcp --ring organize --http 127.0.0.1:8787\n\n\
-         # Launch this Astryx localhost studio with sample data\n\
-         wardbox ui --sample --port 8788",
+    let gemini_agy_cfg = html_escape(
+        "# Gemini CLI (~/.gemini/settings.json) & Antigravity CLI (agy)\n\
+         wardbox integrate gemini-cli --ring read --with-fnox --write\n\
+         wardbox integrate agy --ring read --with-fnox --write\n\n\
+         # Preview every supported client target in one command\n\
+         wardbox integrate all --ring read",
     );
 
-    let oauth_cfg = html_escape(
-        "# Zero-CASA Tier 2 BYO Google Cloud OAuth2 wizard (no third-party proxy)\n\
-         wardbox auth google --setup\n\n\
-         # Inspect global & APAC provider presets (Fastmail, Gmail, QQ, 163, Coremail, iCloud)\n\
+    let codex_cfg = html_escape(
+        "# Safe-merge [mcp_servers.wardbox] into ~/.codex/config.toml\n\
+         wardbox integrate codex --ring draft --with-fnox --write\n\n\
+         [mcp_servers.wardbox]\n\
+         command = \"fnox\"\n\
+         args = [\"exec\", \"--\", \"wardbox\", \"mcp\", \"--ring\", \"draft\"]",
+    );
+
+    let chatgpt_oauth_cfg = html_escape(
+        "# 1. Start Streamable HTTP MCP with OAuth 2.1 auto-discovery (RFC 9728 + 8414 + DCR + PKCE S256)\n\
+         wardbox mcp --ring read --http 127.0.0.1:8787 --public-url https://<your-tunnel>\n\n\
+         # 2. Expose locally via Cloudflare Tunnel or Tailscale Funnel\n\
+         cloudflared tunnel --url http://127.0.0.1:8787\n\
+         # OR: tailscale funnel 8787\n\n\
+         # 3. Connect https://<your-tunnel>/mcp in ChatGPT or Claude.ai Remote Connectors\n\
+         #    Paste the per-run local unlock token on the zero-JS consent screen",
+    );
+
+    let agents_cfg = html_escape(
+        "# OpenCode (opencode.json), Cursor (.cursor/mcp.json), OpenClaw (~/.openclaw/openclaw.json)\n\
+         wardbox integrate opencode --ring draft --write\n\
+         wardbox integrate cursor --ring draft --write\n\
+         wardbox integrate openclaw --ring dispatch --write\n\n\
+         # OpenClaw safety: 4-ring capability boundary lives in Rust outside the LLM —\n\
+         # context compaction can never unlock EXPUNGE or bypass HITL SHA-256 approval",
+    );
+
+    let fnox_cfg = html_escape(
+        "# 1. Generate commit-safe fnox.toml (keychain / age / 1password / bitwarden)\n\
+         wardbox auth fnox-init --provider keychain\n\n\
+         # 2. Store credentials in fnox & reference as fnox:<KEY> in config.toml\n\
+         fnox set WARDBOX_FASTMAIL_TOKEN\n\
+         # password_ref = \"fnox:WARDBOX_FASTMAIL_TOKEN\"\n\n\
+         # 3. Run wardbox or wrap any client config with --with-fnox\n\
+         fnox exec -- wardbox sync\n\
+         wardbox integrate claude-code --with-fnox --write",
+    );
+
+    let sync_dispatch_cfg = html_escape(
+        "# Zero-CASA BYO Google Cloud OAuth2 (setup guide + PKCE loopback flow)\n\
+         wardbox auth google --setup\n\
+         wardbox auth google --save-to-fnox WARDBOX_GOOGLE_REFRESH_TOKEN\n\n\
+         # Live IMAP / JMAP / CalDAV sync into local Turso FTS store\n\
+         wardbox sync --folder INBOX --limit 50\n\n\
+         # Out-of-band SHA-256 approval + immediate SMTP / JMAP transmission\n\
+         wardbox outbox approve <id> --dispatch\n\n\
+         # Inspect 30+ global & APAC provider presets\n\
          wardbox auth presets",
     );
 
     format!(
         r#"<div class="page-head">
             <div>
-                <h1>MCP Capability Rings &amp; Client Setup</h1>
-                <p class="page-sub">Least-privilege 4-ring tool exposure &middot; compact JSON schema vs 551 KB Google Workspace MCP</p>
+                <h1>MCP Capability Rings &amp; Universal Client Setup</h1>
+                <p class="page-sub">Least-privilege 4-ring tool exposure &middot; compact JSON schema vs 551 KB Google Workspace MCP &middot; OAuth 2.1 + fnox ready</p>
             </div>
         </div>
 
@@ -1472,29 +1523,66 @@ fn render_mcp_view(state: &WebState) -> String {
         <div class="code-grid">
             <section class="card">
                 <div class="card-head">
-                    <h2>Claude Code / Cursor / OpenCode / OpenClaw (stdio)</h2>
-                    <span class="badge badge-info">JSON-RPC 2.0</span>
+                    <h2>Claude Code &amp; Claude Desktop</h2>
+                    <span class="badge badge-info">stdio JSON</span>
                 </div>
-                <p class="muted">Drop into <code>.mcp.json</code> or your agent client config. Raise <code>--ring</code> only when needed.</p>
+                <p class="muted">Drop into <code>.mcp.json</code> or <code>claude_desktop_config.json</code> with safe merge. Raise <code>--ring</code> only when needed.</p>
                 <pre class="code-block"><code>{claude_cfg}</code></pre>
             </section>
 
             <section class="card">
                 <div class="card-head">
-                    <h2>Codex / Streamable HTTP &amp; Local Studio</h2>
-                    <span class="badge badge-neutral">127.0.0.1</span>
+                    <h2>Gemini CLI &amp; Antigravity (agy)</h2>
+                    <span class="badge badge-info">mcpServers</span>
                 </div>
-                <p class="muted">Run wardbox as an authenticated local HTTP MCP server or open the HITL Studio.</p>
-                <pre class="code-block"><code>{http_cfg}</code></pre>
+                <p class="muted">Safely merges <code>wardbox</code> into <code>~/.gemini/settings.json</code> or Antigravity CLI config without touching sibling servers.</p>
+                <pre class="code-block"><code>{gemini_agy_cfg}</code></pre>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <h2>OpenAI Codex CLI</h2>
+                    <span class="badge badge-neutral">TOML</span>
+                </div>
+                <p class="muted">Merges <code>[mcp_servers.wardbox]</code> into <code>~/.codex/config.toml</code> with optional <code>fnox exec --</code> wrapping.</p>
+                <pre class="code-block"><code>{codex_cfg}</code></pre>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <h2>ChatGPT &amp; Claude.ai Remote OAuth 2.1</h2>
+                    <span class="badge badge-dispatched">OAuth 2.1 + PKCE</span>
+                </div>
+                <p class="muted">Standard RFC 9728 / RFC 8414 / RFC 7591 DCR discovery with zero-JS local unlock-token consent over HTTPS tunnels.</p>
+                <pre class="code-block"><code>{chatgpt_oauth_cfg}</code></pre>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <h2>OpenCode / Cursor / OpenClaw</h2>
+                    <span class="badge badge-neutral">Multi-Agent</span>
+                </div>
+                <p class="muted">One-command safe config merge for local coding agents and autonomous loops with Rust-enforced ring isolation.</p>
+                <pre class="code-block"><code>{agents_cfg}</code></pre>
+            </section>
+
+            <section class="card">
+                <div class="card-head">
+                    <h2>fnox Secret Vault Quick-Start</h2>
+                    <span class="badge badge-safe">Zero Plaintext</span>
+                </div>
+                <p class="muted">Resolve <code>fnox:&lt;KEY&gt;</code> references from Keychain, age, 1Password, or Bitwarden — never commit tokens to disk.</p>
+                <pre class="code-block"><code>{fnox_cfg}</code></pre>
             </section>
         </div>
 
         <section class="card section-block">
             <div class="card-head">
-                <h2>Zero-CASA BYO Google OAuth2 &amp; Provider Presets</h2>
+                <h2>Live Sync, Zero-CASA BYO Google OAuth2 &amp; Dispatch</h2>
                 <span class="badge badge-safe">$0 / yr</span>
             </div>
-            <pre class="code-block"><code>{oauth_cfg}</code></pre>
+            <p class="muted">Sync real IMAP/JMAP/CalDAV mailboxes through the sanitizer firewall and dispatch approved SHA-256 outbox items over SMTP/JMAP.</p>
+            <pre class="code-block"><code>{sync_dispatch_cfg}</code></pre>
         </section>"#
     )
 }
@@ -1885,6 +1973,9 @@ const ASTRYX_CSS: &str = r#"
   --badge-safe-bg: #ECFDF3;
   --badge-safe-ink: #067647;
   --badge-safe-border: #ABEFC6;
+  --badge-dispatched-bg: #E0F2FE;
+  --badge-dispatched-ink: #0369A1;
+  --badge-dispatched-border: #7DD3FC;
   --code-bg: #F4F5F7;
   --code-ink: #1D2939;
   --card-shadow: 0 1px 2px rgba(13, 15, 18, 0.04);
@@ -1925,6 +2016,9 @@ const ASTRYX_CSS: &str = r#"
   --badge-safe-bg: rgba(16, 185, 129, 0.14);
   --badge-safe-ink: #6EE7B7;
   --badge-safe-border: rgba(16, 185, 129, 0.28);
+  --badge-dispatched-bg: rgba(14, 165, 233, 0.16);
+  --badge-dispatched-ink: #7DD3FC;
+  --badge-dispatched-border: rgba(56, 189, 248, 0.34);
   --code-bg: #1A1E28;
   --code-ink: #E2E8F0;
   --card-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
@@ -2174,6 +2268,7 @@ h3.subhead { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--i
 .badge-high { background: var(--badge-high-bg); color: var(--badge-high-ink); border-color: var(--badge-high-border); }
 .badge-info { background: var(--badge-info-bg); color: var(--badge-info-ink); border-color: var(--badge-info-border); }
 .badge-safe { background: var(--badge-safe-bg); color: var(--badge-safe-ink); border-color: var(--badge-safe-border); }
+.badge-dispatched { background: var(--badge-dispatched-bg); color: var(--badge-dispatched-ink); border-color: var(--badge-dispatched-border); }
 .badge-neutral { background: var(--surface-subtle); color: var(--ink-secondary); border-color: var(--border); }
 .badge-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 

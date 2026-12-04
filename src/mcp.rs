@@ -1,17 +1,24 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::body::Bytes;
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Duration, Utc};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::calendar::{CalendarEvent, compute_free_busy, expand_events};
@@ -783,10 +790,123 @@ pub async fn serve_stdio(store: Arc<Store>, ring: CapabilityRing) -> Result<()> 
     Ok(())
 }
 
+const OAUTH_MAX_CLIENTS: usize = 256;
+const OAUTH_MAX_CODES: usize = 256;
+const OAUTH_MAX_TOKENS: usize = 256;
+const OAUTH_CODE_TTL_SECONDS: i64 = 300;
+const OAUTH_TOKEN_TTL_SECONDS: i64 = 3600;
+const OAUTH_CONSENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+#[derive(Debug, Clone)]
+struct RegisteredClient {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct AuthCodeRecord {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+struct AccessTokenRecord {
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Default)]
+struct OAuthStore {
+    clients: HashMap<String, RegisteredClient>,
+    auth_codes: HashMap<String, AuthCodeRecord>,
+    access_tokens: HashMap<String, AccessTokenRecord>,
+}
+
+impl OAuthStore {
+    fn prune_expired(&mut self, now: DateTime<Utc>) {
+        self.auth_codes.retain(|_, rec| rec.expires_at > now);
+        self.access_tokens.retain(|_, rec| rec.expires_at > now);
+    }
+}
+
 #[derive(Clone)]
 struct HttpMcpState {
     server: Arc<McpServer>,
     bearer_token: String,
+    public_base_url: Option<String>,
+    oauth: Arc<RwLock<OAuthStore>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterClientRequest {
+    #[serde(default)]
+    client_name: Option<String>,
+    #[serde(default)]
+    redirect_uris: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthorizeQuery {
+    #[serde(default)]
+    response_type: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    #[serde(default)]
+    code_challenge: Option<String>,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthorizeForm {
+    #[serde(default)]
+    response_type: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    code_challenge: String,
+    #[serde(default)]
+    code_challenge_method: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    unlock_token: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TokenRequest {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    redirect_uri: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    code_verifier: String,
+}
+
+struct ValidatedAuthorizeParams {
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
+    code_challenge: String,
+    state: String,
+    scope: String,
 }
 
 /// Constant-time byte comparison to prevent timing side-channels on bearer/CSRF tokens.
@@ -810,14 +930,588 @@ pub fn generate_bearer_token() -> String {
     hex::encode(bytes)
 }
 
+fn normalize_public_base_url(public_base_url: Option<String>) -> Option<String> {
+    public_base_url.and_then(|raw| {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    })
+}
+
+fn resolve_base_url(state: &HttpMcpState, headers: &HeaderMap) -> String {
+    if let Some(ref base) = state.public_base_url {
+        return base.clone();
+    }
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && h.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                })
+        })
+    {
+        let proto = headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|p| *p == "https" || *p == "http")
+            .unwrap_or("http");
+        return format!("{proto}://{host}");
+    }
+    "http://127.0.0.1".to_string()
+}
+
+fn validate_redirect_uri(uri: &str) -> bool {
+    let uri = uri.trim();
+    if uri.is_empty()
+        || uri.len() > 2048
+        || uri.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#')
+    {
+        return false;
+    }
+    if let Some(rest) = uri.strip_prefix("https://") {
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        return !authority.is_empty()
+            && !authority.contains('@')
+            && authority.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+            });
+    }
+    if let Some(rest) = uri.strip_prefix("http://") {
+        let authority = rest.split(['/', '?']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let (host, port_opt) = if let Some(after_bracket) = authority.strip_prefix("[::1]") {
+            if after_bracket.is_empty() {
+                ("[::1]", None)
+            } else if let Some(port) = after_bracket.strip_prefix(':') {
+                ("[::1]", Some(port))
+            } else {
+                return false;
+            }
+        } else if let Some((h, p)) = authority.split_once(':') {
+            (h, Some(p))
+        } else {
+            (authority, None)
+        };
+        if let Some(port) = port_opt
+            && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        return matches!(host, "127.0.0.1" | "localhost" | "[::1]");
+    }
+    false
+}
+
+fn is_valid_pkce_challenge(challenge: &str) -> bool {
+    (43..=128).contains(&challenge.len())
+        && challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_form_urlencoded(body: &[u8]) -> HashMap<String, String> {
+    let text = String::from_utf8_lossy(body);
+    let mut map = HashMap::new();
+    for pair in text.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    map
+}
+
+fn oauth_html_response(status: StatusCode, body: String) -> Response {
+    let mut resp = (status, Html(body)).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(OAUTH_CONSENT_CSP),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn render_oauth_consent_page(
+    params: &ValidatedAuthorizeParams,
+    ring: CapabilityRing,
+    error_message: Option<&str>,
+) -> String {
+    let client_name = html_escape(&params.client_name);
+    let client_id = html_escape(&params.client_id);
+    let redirect_uri = html_escape(&params.redirect_uri);
+    let code_challenge = html_escape(&params.code_challenge);
+    let state_val = html_escape(&params.state);
+    let scope_val = html_escape(&params.scope);
+    let ring_name = html_escape(ring.as_str());
+    let tool_count = McpServer::tools_for_ring(ring).len();
+
+    let ring_summary = match ring {
+        CapabilityRing::Read => {
+            "Read-only mail search, sanitized thread reading, calendar agenda & free/busy. Zero write tools."
+        }
+        CapabilityRing::Organize => {
+            "Read + reversible tag/archive mutations backed by undo_journal. Zero EXPUNGE or outbound send."
+        }
+        CapabilityRing::Draft => {
+            "Read + organize + editable drafts & attendee-free tentative holds. Zero external emails or invites."
+        }
+        CapabilityRing::Dispatch => {
+            "Read + organize + draft + SHA-256 HITL outbox staging. Outbound sends always require separate human approval."
+        }
+    };
+
+    let error_block = match error_message {
+        Some(msg) => format!(
+            r#"<div class="alert" role="alert"><strong>Authorization failed:</strong> {}</div>"#,
+            html_escape(msg)
+        ),
+        None => String::new(),
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Authorize {client_name} — wardbox MCP</title>
+<style>
+:root {{
+  color-scheme: light dark;
+  --bg: #F8F9FB;
+  --surface: #FFFFFF;
+  --subtle: #F2F4F7;
+  --border: #E4E7EC;
+  --ink: #0D0F12;
+  --muted: #667085;
+  --accent: #1877F2;
+  --badge-bg: #EFF8FF;
+  --badge-ink: #175CD3;
+  --badge-border: #B2DDFF;
+  --crit-bg: #FEF3F2;
+  --crit-ink: #B42318;
+  --crit-border: #FECDCA;
+  --btn-bg: #0D0F12;
+  --btn-ink: #FFFFFF;
+}}
+@media (prefers-color-scheme: dark) {{
+  :root {{
+    --bg: #0B0D11;
+    --surface: #12151C;
+    --subtle: #1A1E28;
+    --border: #252B3B;
+    --ink: #F5F7FA;
+    --muted: #8E99AD;
+    --accent: #4D94FF;
+    --badge-bg: rgba(77, 148, 255, 0.14);
+    --badge-ink: #93C5FD;
+    --badge-border: rgba(77, 148, 255, 0.28);
+    --crit-bg: rgba(240, 68, 56, 0.14);
+    --crit-ink: #FCA5A5;
+    --crit-border: rgba(240, 68, 56, 0.28);
+    --btn-bg: #F5F7FA;
+    --btn-ink: #0D0F12;
+  }}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}}
+.card {{
+  width: 100%;
+  max-width: 480px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 28px;
+  box-shadow: 0 2px 10px rgba(13, 15, 18, 0.06);
+}}
+.brand {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+}}
+.brand-name {{
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+}}
+.badge {{
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 9999px;
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--badge-bg);
+  color: var(--badge-ink);
+  border: 1px solid var(--badge-border);
+}}
+h1 {{
+  margin: 0 0 8px;
+  font-size: 20px;
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}}
+.lead {{
+  margin: 0 0 18px;
+  color: var(--muted);
+}}
+.meta {{
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 18px;
+}}
+.meta-row {{
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 13px;
+}}
+.meta-row:last-child {{ margin-bottom: 0; }}
+.meta-key {{ color: var(--muted); flex-shrink: 0; }}
+.meta-val {{
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+  font-size: 12px;
+  word-break: break-all;
+  text-align: right;
+}}
+.ring-note {{
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0 0 18px;
+}}
+.alert {{
+  background: var(--crit-bg);
+  color: var(--crit-ink);
+  border: 1px solid var(--crit-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 16px;
+  font-size: 13px;
+}}
+label {{
+  display: block;
+  font-weight: 600;
+  margin-bottom: 6px;
+  font-size: 13px;
+}}
+input[type="password"] {{
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
+  font-size: 13px;
+  margin-bottom: 16px;
+}}
+button {{
+  width: 100%;
+  padding: 11px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--btn-bg);
+  color: var(--btn-ink);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}}
+.foot {{
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--muted);
+  text-align: center;
+}}
+</style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <span class="brand-name">wardbox MCP OAuth 2.1</span>
+      <span class="badge">Ring: {ring_name} ({tool_count} tools)</span>
+    </div>
+    <h1>Approve Remote MCP Access</h1>
+    <p class="lead"><strong>{client_name}</strong> is requesting PKCE-bound OAuth 2.1 access to your local wardbox MCP gateway.</p>
+    {error_block}
+    <div class="meta">
+      <div class="meta-row"><span class="meta-key">Client</span><span class="meta-val">{client_name}</span></div>
+      <div class="meta-row"><span class="meta-key">Client ID</span><span class="meta-val">{client_id}</span></div>
+      <div class="meta-row"><span class="meta-key">Redirect URI</span><span class="meta-val">{redirect_uri}</span></div>
+      <div class="meta-row"><span class="meta-key">Scope</span><span class="meta-val">wardbox:{ring_name}</span></div>
+    </div>
+    <p class="ring-note">{ring_summary}</p>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="response_type" value="code">
+      <input type="hidden" name="client_id" value="{client_id}">
+      <input type="hidden" name="redirect_uri" value="{redirect_uri}">
+      <input type="hidden" name="code_challenge" value="{code_challenge}">
+      <input type="hidden" name="code_challenge_method" value="S256">
+      <input type="hidden" name="state" value="{state_val}">
+      <input type="hidden" name="scope" value="{scope_val}">
+      <label for="unlock_token">Local Unlock Token (printed by wardbox mcp at startup)</label>
+      <input id="unlock_token" name="unlock_token" type="password" autocomplete="off" required placeholder="Paste 64-char hex unlock token">
+      <button type="submit">Approve &amp; Grant Ring `{ring_name}`</button>
+    </form>
+    <p class="foot">Zero JavaScript &middot; Strict CSP &middot; PKCE S256 &middot; No EXPUNGE or direct unapproved send tools</p>
+  </main>
+</body>
+</html>"#
+    )
+}
+
+struct AuthorizeInput<'a> {
+    response_type: &'a str,
+    client_id: &'a str,
+    redirect_uri: &'a str,
+    code_challenge: &'a str,
+    code_challenge_method: &'a str,
+    oauth_state: &'a str,
+    scope: &'a str,
+}
+
+async fn validate_authorize_request(
+    state: &HttpMcpState,
+    input: AuthorizeInput<'_>,
+) -> std::result::Result<ValidatedAuthorizeParams, (StatusCode, Value)> {
+    if input.response_type != "code" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "unsupported_response_type",
+                "error_description": "only response_type=code is supported"
+            }),
+        ));
+    }
+    if input.code_challenge_method != "S256" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_request",
+                "error_description": "code_challenge_method must be S256"
+            }),
+        ));
+    }
+    if !is_valid_pkce_challenge(input.code_challenge) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_request",
+                "error_description": "missing or invalid PKCE S256 code_challenge"
+            }),
+        ));
+    }
+
+    let oauth = state.oauth.read().await;
+    let Some(client) = oauth.clients.get(input.client_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_client",
+                "error_description": "unknown client_id; register via POST /oauth/register first"
+            }),
+        ));
+    };
+
+    if !client.redirect_uris.iter().any(|u| u == input.redirect_uri) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            json!({
+                "error": "invalid_redirect_uri",
+                "error_description": "redirect_uri does not exactly match a registered URI for client_id"
+            }),
+        ));
+    }
+
+    Ok(ValidatedAuthorizeParams {
+        client_id: client.client_id.clone(),
+        client_name: client.client_name.clone(),
+        redirect_uri: input.redirect_uri.to_string(),
+        code_challenge: input.code_challenge.to_string(),
+        state: input.oauth_state.to_string(),
+        scope: if input.scope.trim().is_empty() {
+            format!("wardbox:{}", state.server.ring().as_str())
+        } else {
+            input.scope.trim().to_string()
+        },
+    })
+}
+
+async fn is_authorized_bearer(state: &HttpMcpState, headers: &HeaderMap) -> bool {
+    let Some(tok) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+
+    if constant_time_eq(tok.as_bytes(), state.bearer_token.as_bytes()) {
+        return true;
+    }
+
+    let now = Utc::now();
+    let oauth = state.oauth.read().await;
+    let mut matched = false;
+    for (issued_tok, rec) in &oauth.access_tokens {
+        if rec.expires_at > now && constant_time_eq(tok.as_bytes(), issued_tok.as_bytes()) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+fn unauthorized_mcp_response(state: &HttpMcpState, headers: &HeaderMap) -> Response {
+    let base = resolve_base_url(state, headers);
+    let challenge =
+        format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"");
+    let mut resp = (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "missing or invalid Bearer token" })),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&challenge) {
+        resp.headers_mut().insert(header::WWW_AUTHENTICATE, val);
+    }
+    resp
+}
+
 pub fn build_http_router(store: Arc<Store>, ring: CapabilityRing, bearer_token: String) -> Router {
+    build_http_router_with_public_url(store, ring, bearer_token, None)
+}
+
+pub fn build_http_router_with_public_url(
+    store: Arc<Store>,
+    ring: CapabilityRing,
+    bearer_token: String,
+    public_base_url: Option<String>,
+) -> Router {
     let state = HttpMcpState {
         server: Arc::new(McpServer::new(store, ring)),
         bearer_token,
+        public_base_url: normalize_public_base_url(public_base_url),
+        oauth: Arc::new(RwLock::new(OAuthStore::default())),
     };
     Router::new()
-        .route("/mcp", post(handle_http_mcp))
+        .route("/mcp", post(handle_http_mcp).get(handle_http_mcp_get))
         .route("/healthz", get(handle_healthz))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(handle_oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(handle_oauth_protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(handle_oauth_authorization_server),
+        )
+        .route("/oauth/register", post(handle_oauth_register))
+        .route(
+            "/oauth/authorize",
+            get(handle_oauth_authorize_get).post(handle_oauth_authorize_post),
+        )
+        .route("/oauth/token", post(handle_oauth_token))
         .with_state(state)
 }
 
@@ -828,23 +1522,408 @@ async fn handle_healthz() -> impl IntoResponse {
     )
 }
 
+async fn handle_oauth_protected_resource(
+    State(state): State<HttpMcpState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let base = resolve_base_url(&state, &headers);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "resource": format!("{base}/mcp"),
+            "authorization_servers": [base],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": [
+                "wardbox:read",
+                "wardbox:organize",
+                "wardbox:draft",
+                "wardbox:dispatch"
+            ]
+        })),
+    )
+}
+
+async fn handle_oauth_authorization_server(
+    State(state): State<HttpMcpState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let base = resolve_base_url(&state, &headers);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "issuer": base,
+            "authorization_endpoint": format!("{base}/oauth/authorize"),
+            "token_endpoint": format!("{base}/oauth/token"),
+            "registration_endpoint": format!("{base}/oauth/register"),
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"]
+        })),
+    )
+}
+
+async fn handle_oauth_register(
+    State(state): State<HttpMcpState>,
+    Json(req): Json<RegisterClientRequest>,
+) -> Response {
+    if req.redirect_uris.is_empty() || req.redirect_uris.len() > 16 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_redirect_uri",
+                "error_description": "redirect_uris must contain between 1 and 16 URIs"
+            })),
+        )
+            .into_response();
+    }
+
+    let mut normalized_uris = Vec::with_capacity(req.redirect_uris.len());
+    for uri in &req.redirect_uris {
+        let trimmed = uri.trim();
+        if !validate_redirect_uri(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_redirect_uri",
+                    "error_description": "redirect_uris must be https:// or loopback http://127.0.0.1 / http://localhost"
+                })),
+            )
+                .into_response();
+        }
+        normalized_uris.push(trimmed.to_string());
+    }
+
+    let client_name = req
+        .client_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>())
+        .unwrap_or_else(|| "MCP Client".to_string());
+
+    let client_id = format!("wb_cli_{}", Uuid::new_v4().simple());
+    let record = RegisteredClient {
+        client_id: client_id.clone(),
+        client_name: client_name.clone(),
+        redirect_uris: normalized_uris.clone(),
+        created_at: Utc::now(),
+    };
+
+    let mut oauth = state.oauth.write().await;
+    if oauth.clients.len() >= OAUTH_MAX_CLIENTS
+        && let Some(oldest_id) = oauth
+            .clients
+            .values()
+            .min_by_key(|c| c.created_at)
+            .map(|c| c.client_id.clone())
+    {
+        oauth.clients.remove(&oldest_id);
+    }
+    oauth.clients.insert(client_id.clone(), record);
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "client_id": client_id,
+            "client_name": client_name,
+            "redirect_uris": normalized_uris,
+            "token_endpoint_auth_method": "none"
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_oauth_authorize_get(
+    State(state): State<HttpMcpState>,
+    Query(q): Query<AuthorizeQuery>,
+) -> Response {
+    let validated = match validate_authorize_request(
+        &state,
+        AuthorizeInput {
+            response_type: q.response_type.as_deref().unwrap_or(""),
+            client_id: q.client_id.as_deref().unwrap_or(""),
+            redirect_uri: q.redirect_uri.as_deref().unwrap_or(""),
+            code_challenge: q.code_challenge.as_deref().unwrap_or(""),
+            code_challenge_method: q.code_challenge_method.as_deref().unwrap_or(""),
+            oauth_state: q.state.as_deref().unwrap_or(""),
+            scope: q.scope.as_deref().unwrap_or(""),
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((status, body)) => return (status, Json(body)).into_response(),
+    };
+
+    let html = render_oauth_consent_page(&validated, state.server.ring(), None);
+    oauth_html_response(StatusCode::OK, html)
+}
+
+async fn handle_oauth_authorize_post(
+    State(state): State<HttpMcpState>,
+    Form(form): Form<AuthorizeForm>,
+) -> Response {
+    let validated = match validate_authorize_request(
+        &state,
+        AuthorizeInput {
+            response_type: &form.response_type,
+            client_id: &form.client_id,
+            redirect_uri: &form.redirect_uri,
+            code_challenge: &form.code_challenge,
+            code_challenge_method: &form.code_challenge_method,
+            oauth_state: &form.state,
+            scope: &form.scope,
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err((status, body)) => return (status, Json(body)).into_response(),
+    };
+
+    if !constant_time_eq(
+        form.unlock_token.trim().as_bytes(),
+        state.bearer_token.as_bytes(),
+    ) {
+        let html = render_oauth_consent_page(
+            &validated,
+            state.server.ring(),
+            Some("Invalid unlock token. Paste the exact token printed when wardbox mcp started."),
+        );
+        return oauth_html_response(StatusCode::UNAUTHORIZED, html);
+    }
+
+    let now = Utc::now();
+    let code = format!("wb_code_{}", generate_bearer_token());
+    {
+        let mut oauth = state.oauth.write().await;
+        oauth.prune_expired(now);
+        if oauth.auth_codes.len() >= OAUTH_MAX_CODES
+            && let Some(oldest_code) = oauth
+                .auth_codes
+                .iter()
+                .min_by_key(|(_, rec)| rec.expires_at)
+                .map(|(k, _)| k.clone())
+        {
+            oauth.auth_codes.remove(&oldest_code);
+        }
+        oauth.auth_codes.insert(
+            code.clone(),
+            AuthCodeRecord {
+                client_id: validated.client_id,
+                redirect_uri: validated.redirect_uri.clone(),
+                code_challenge: validated.code_challenge,
+                expires_at: now + Duration::seconds(OAUTH_CODE_TTL_SECONDS),
+            },
+        );
+    }
+
+    let sep = if validated.redirect_uri.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let mut location = format!(
+        "{}{sep}code={}",
+        validated.redirect_uri,
+        percent_encode(&code)
+    );
+    if !validated.state.is_empty() {
+        location.push_str(&format!("&state={}", percent_encode(&validated.state)));
+    }
+
+    let mut resp = StatusCode::FOUND.into_response();
+    if let Ok(loc) = HeaderValue::from_str(&location) {
+        resp.headers_mut().insert(header::LOCATION, loc);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_oauth_token(
+    State(state): State<HttpMcpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let req: TokenRequest = if content_type
+        .to_ascii_lowercase()
+        .contains("application/json")
+        || body.first().copied() == Some(b'{')
+    {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_request",
+                        "error_description": "malformed JSON token request body"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        let mut fields = parse_form_urlencoded(&body);
+        TokenRequest {
+            grant_type: fields.remove("grant_type").unwrap_or_default(),
+            code: fields.remove("code").unwrap_or_default(),
+            redirect_uri: fields.remove("redirect_uri").unwrap_or_default(),
+            client_id: fields.remove("client_id").unwrap_or_default(),
+            code_verifier: fields.remove("code_verifier").unwrap_or_default(),
+        }
+    };
+
+    if req.grant_type != "authorization_code" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "unsupported_grant_type",
+                "error_description": "only grant_type=authorization_code is supported"
+            })),
+        )
+            .into_response();
+    }
+
+    if req.code.is_empty()
+        || req.redirect_uri.is_empty()
+        || req.client_id.is_empty()
+        || req.code_verifier.is_empty()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_request",
+                "error_description": "code, redirect_uri, client_id, and code_verifier are required"
+            })),
+        )
+            .into_response();
+    }
+
+    let now = Utc::now();
+    let mut oauth = state.oauth.write().await;
+    oauth.prune_expired(now);
+
+    let Some(rec) = oauth.auth_codes.get(&req.code).cloned() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_grant",
+                "error_description": "authorization code is invalid, already used, or expired"
+            })),
+        )
+            .into_response();
+    };
+
+    if rec.expires_at <= now
+        || rec.client_id != req.client_id
+        || rec.redirect_uri != req.redirect_uri
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_grant",
+                "error_description": "authorization code does not match client_id or redirect_uri"
+            })),
+        )
+            .into_response();
+    }
+
+    let computed_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(req.code_verifier.as_bytes()));
+    if !constant_time_eq(computed_challenge.as_bytes(), rec.code_challenge.as_bytes()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_grant",
+                "error_description": "PKCE S256 code_verifier mismatch"
+            })),
+        )
+            .into_response();
+    }
+
+    // Burn the one-time authorization code after successful PKCE verification.
+    oauth.auth_codes.remove(&req.code);
+
+    let access_token = format!("wb_tok_{}", generate_bearer_token());
+    if oauth.access_tokens.len() >= OAUTH_MAX_TOKENS
+        && let Some(oldest_tok) = oauth
+            .access_tokens
+            .iter()
+            .min_by_key(|(_, r)| r.expires_at)
+            .map(|(k, _)| k.clone())
+    {
+        oauth.access_tokens.remove(&oldest_tok);
+    }
+    oauth.access_tokens.insert(
+        access_token.clone(),
+        AccessTokenRecord {
+            expires_at: now + Duration::seconds(OAUTH_TOKEN_TTL_SECONDS),
+        },
+    );
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(json!({
+            "access_token": access_token,
+            "token_type": "Bearer",
+            "expires_in": OAUTH_TOKEN_TTL_SECONDS,
+            "scope": format!("wardbox:{}", state.server.ring().as_str())
+        })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+async fn handle_http_mcp_get(State(state): State<HttpMcpState>, headers: HeaderMap) -> Response {
+    if !is_authorized_bearer(&state, &headers).await {
+        return unauthorized_mcp_response(&state, &headers);
+    }
+
+    let wants_sse = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("text/event-stream"));
+
+    if wants_sse {
+        let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("POST"));
+        return resp;
+    }
+
+    let base = resolve_base_url(&state, &headers);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "ok",
+            "service": "wardbox-mcp",
+            "transport": "streamable-http",
+            "endpoint": format!("{base}/mcp"),
+            "ring": state.server.ring().as_str(),
+            "supported_protocol_versions": SUPPORTED_PROTOCOL_VERSIONS
+        })),
+    )
+        .into_response()
+}
+
 async fn handle_http_mcp(
     State(state): State<HttpMcpState>,
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> Response {
-    let auth_ok = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.bearer_token.as_bytes()));
-
-    if !auth_ok {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "missing or invalid Bearer token" })),
-        )
-            .into_response();
+    if !is_authorized_bearer(&state, &headers).await {
+        return unauthorized_mcp_response(&state, &headers);
     }
 
     match state.server.handle_jsonrpc_request(req).await {
@@ -858,14 +1937,27 @@ pub async fn serve_http(
     ring: CapabilityRing,
     addr: SocketAddr,
     bearer_token: String,
+    public_base_url: Option<String>,
 ) -> Result<()> {
-    let router = build_http_router(store, ring, bearer_token.clone());
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind Streamable HTTP MCP server on {addr}"))?;
     let actual = listener.local_addr()?;
+    let effective_base =
+        normalize_public_base_url(public_base_url).unwrap_or_else(|| format!("http://{actual}"));
+    let router = build_http_router_with_public_url(
+        store,
+        ring,
+        bearer_token.clone(),
+        Some(effective_base.clone()),
+    );
     eprintln!("wardbox MCP Streamable HTTP listening on http://{actual}/mcp");
-    eprintln!("Ring: {} | Bearer token: {bearer_token}", ring.as_str());
+    eprintln!("Public base URL: {effective_base}");
+    eprintln!("OAuth 2.1 discovery: {effective_base}/.well-known/oauth-protected-resource");
+    eprintln!(
+        "Ring: {} | Unlock / Bearer token: {bearer_token}",
+        ring.as_str()
+    );
     axum::serve(listener, router).await?;
     Ok(())
 }

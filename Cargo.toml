@@ -23,6 +23,7 @@ clap = { version = "4", features = ["derive", "env"] }
 ego-tree = "0.10"
 encoding_rs = "0.8"
 hex = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
@@ -37,6 +38,7 @@ tokio-rustls = "0.26"
 toml = "0.8"
 turso = { version = "0.9.0-pre.8", default-features = false, features = ["fts", "pure-rust-crypto", "sync", "tls-ring"] }
 uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
 zeroize = "1"
 
 [dev-dependencies]

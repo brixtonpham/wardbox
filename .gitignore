@@ -1,5 +1,6 @@
 /target/
 /.codegraph/
+/growth/
 *.db
 *.db-wal
 *.db-shm

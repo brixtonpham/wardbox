@@ -3,6 +3,8 @@
 pub mod calendar;
 pub mod config;
 pub mod demo;
+pub mod dispatch;
+pub mod integrate;
 pub mod mcp;
 pub mod policy;
 pub mod sanitize;

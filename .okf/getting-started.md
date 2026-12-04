@@ -27,7 +27,7 @@ covers:
 status: stable
 generated:
   by: human:brixtonpham
-  at: '2026-12-03T18:10:00Z'
+  at: '2026-12-04T09:00:00Z'
 sources:
   - id: wardbox-cargo
     resource: Cargo.toml
@@ -39,19 +39,19 @@ sources:
 
 # Overview
 
-`wardbox` is a single-binary, local-first Rust Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway targeting Claude Code, OpenClaw, Codex, OpenCode, and Cursor.[^wardbox-agents] It runs with `#![forbid(unsafe_code)]` on Rust 1.88+ and is dual-licensed under `MIT OR Apache-2.0` with zero CLA.[^wardbox-cargo]
+`wardbox` is a single-binary, local-first Rust Mail & Calendar daemon, Unix CLI (`--json`), and prompt-injection-safe MCP gateway targeting Claude Code, Claude Desktop, Gemini CLI, Antigravity (`agy`), Codex, OpenCode, Cursor, OpenClaw, and ChatGPT/Claude.ai Remote Connectors (OAuth 2.1), with native `fnox` secret vault integration.[^wardbox-agents] It runs with `#![forbid(unsafe_code)]` on Rust 1.88+ and is dual-licensed under `MIT OR Apache-2.0` with zero CLA.[^wardbox-cargo]
 
 # Module Map
 
 | Module | Concept | Primary Responsibility |
 |---|---|---|
-| `src/store.rs` | [Store](/architecture/store.md) | Pure-Rust async Turso embedded DB + native Tantivy BM25 FTS (`ngram`), optional encrypted Turso Cloud sync, `pending_actions`, `undo_journal`, `audit_log` |
+| `src/store.rs` | [Store](/architecture/store.md) | Pure-Rust async Turso embedded DB + native Tantivy BM25 FTS (`ngram`), optional encrypted Turso Cloud sync, `pending_actions` (`pending`/`approved`/`dispatched`/`rejected`), `undo_journal`, `audit_log` |
 | `src/sanitize.rs` | [Sanitizer](/architecture/sanitize.md) | Pre-LLM DOM+CSS firewall, invisible Unicode/homoglyph stripping, EchoLeak killer, CJK MIME decoding |
 | `src/calendar.rs` | [Calendar](/architecture/calendar.md) | RFC 5545 parser, CLDR Windows-to-IANA `TZID` normalization, deterministic `RRULE`/`EXDATE` free/busy |
 | `src/policy.rs` | [Policy](/architecture/policy.md) | 4-Ring Capability Engine (`read`, `organize`, `draft`, `dispatch`), SHA-256 digests, risk warnings, `ATTENDEE` gating |
-| `src/sync.rs` | [Sync](/architecture/sync.md) | IMAP/SMTP/JMAP/CalDAV sync, APAC provider quirks, per-account `socks5h://` proxy, BYO-GCP OAuth |
-| `src/mcp.rs` | [MCP Gateway](/architecture/mcp.md) | Compact `<15 KB` JSON-RPC 2.0 server (`stdio` + `Streamable HTTP`) and cross-domain scheduling |
-| `src/web.rs` | [HITL Web Console](/architecture/web.md) | Ephemeral `127.0.0.1` approval UI with per-run bearer token, strict CSP, and `<iframe sandbox="">` |
+| `src/sync.rs` / `src/dispatch.rs` | [Sync](/architecture/sync.md) | Live IMAP/JMAP/CalDAV sync (`wardbox sync`), `fnox:<KEY>` vault refs, APAC provider quirks, per-account `socks5h://` proxy, BYO-GCP OAuth PKCE loopback, and pure-Rust SMTP/JMAP outbox dispatch |
+| `src/mcp.rs` / `src/integrate.rs` | [MCP Gateway](/architecture/mcp.md) | Compact `<15 KB` JSON-RPC 2.0 server (`stdio` + `Streamable HTTP`), built-in Remote MCP OAuth 2.1 Authorization Server, cross-domain scheduling, and `wardbox integrate` safe JSON/TOML merger |
+| `src/web.rs` | [HITL Web Console](/architecture/web.md) | Ephemeral `127.0.0.1` Astryx Studio (`Outbox` incl. `dispatched` filter, `Inbox`, `Calendar`, `Firewall`, `MCP` universal setup cards) with per-run bearer token, strict zero-JS CSP, and `<iframe sandbox="">` |
 
 # Non-Negotiable Invariants
 

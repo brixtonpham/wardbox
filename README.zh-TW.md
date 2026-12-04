@@ -6,13 +6,28 @@
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](#安裝方式)
 [![Unsafe Code: Forbidden](https://img.shields.io/badge/unsafe-0%20%28forbid%29-brightgreen.svg)](#安全架構)
 
-**專為 Claude Code、OpenClaw、Codex、OpenCode 與 Cursor 打造的本機優先 Rust 郵件＋行事曆背景服務、Unix CLI（`--json`）與防提示詞注入 MCP 閘道：`<15 KB` 精簡工具 Schema（對比 Google 官方 `551 KB`）、純 Rust Turso 嵌入式資料庫＋原生 Tantivy BM25 全文檢索 `$0 / 千次`（對比 `$5 / 千次`）、支援選配端到端加密 Turso Cloud 同步、不受 2027-02-01 Google Workspace AI Tools Addendum 限制，並內建確定性 4 環人工核准寄件匣（HITL Outbox）。**
+**專為 Claude Code、Claude Desktop、Gemini CLI、Antigravity（`agy`）、Codex、OpenCode、Cursor、OpenClaw 與 ChatGPT / Claude.ai 遠端連接器打造的本機優先 Rust 郵件＋行事曆背景服務、Unix CLI（`--json`）與防提示詞注入 MCP 閘道：內建標準 MCP OAuth 2.1 授權伺服器、`fnox` 密鑰保險庫整合、即時 IMAP/JMAP/CalDAV 同步與 SMTP/JMAP 外寄、`<15 KB` 精簡工具 Schema（對比 Google 官方 `551 KB`）、純 Rust Turso 嵌入式資料庫＋原生 Tantivy BM25 全文檢索 `$0 / 千次`（對比 `$5 / 千次`）、不受 2027-02-01 Google Workspace AI Tools Addendum 限制，並內建確定性 4 環人工核准寄件匣（HITL Outbox）。**
 
 ---
 
-## 5 行 MCP 設定即刻啟用
+## 一鍵整合所有 AI 用戶端（`wardbox integrate`）
 
-預設以唯讀 `read` 權限環啟動；加上 `--sample` 即可在**零真實信箱憑證**下體驗沙盒：
+透過 `wardbox integrate` 一鍵產生或安全合併全部 10 個目標（`claude-code`、`claude-desktop`、`gemini-cli`、`agy`、`codex`、`opencode`、`cursor`、`openclaw`、`chatgpt`、`fnox`），僅寫入 `wardbox` 區塊且完整保留既有 MCP 設定；加上 `--with-fnox` 可自動以 `fnox exec --` 封裝密鑰：
+
+```bash
+# 檢視全部 10 個目標的整合指令摘要
+wardbox integrate all --ring read
+
+# 安全合併進既有的 JSON / TOML 設定檔
+wardbox integrate claude-code --ring draft --with-fnox --write
+wardbox integrate gemini-cli  --ring read  --with-fnox --write
+wardbox integrate codex       --ring draft --with-fnox --write
+
+# 啟動內建 OAuth 2.1（RFC 9728 / 8414 / 7591 DCR / PKCE S256）供 ChatGPT / Claude.ai 遠端連線
+wardbox mcp --ring read --http 127.0.0.1:8787 --public-url https://<your-tunnel>
+```
+
+或直接貼上 5 行 stdio 設定（預設唯讀 `read` 環；加上 `--sample` 可於**零真實信箱憑證**下體驗沙盒）：
 
 ```json
 {
@@ -25,7 +40,7 @@
 }
 ```
 
-> **OpenCode、Codex、Claude Code、OpenClaw、Cursor** 完整設定檔、BYO Google Cloud OAuth（破解 7 天 `invalid_grant` 過期陷阱）與單帳號 `socks5h://` 代理教學，請見 [`docs/mcp-configs.md`](docs/mcp-configs.md)。
+> 全部 10 個目標設定、ChatGPT / Claude.ai 遠端 OAuth 2.1（Cloudflare Tunnel / Tailscale Funnel）、`fnox` 密鑰整合、BYO Google Cloud OAuth 本機回呼授權與單帳號 `socks5h://` 代理教學，請見 [`docs/mcp-configs.md`](docs/mcp-configs.md)。
 
 ---
 
@@ -90,11 +105,21 @@ wardbox mcp --sample --ring draft
 | **Ring 3: `draft`** | `--ring draft` | 撰寫郵件草稿與不含外部參與者的暫定行程保留 | 行事曆寫入強制阻擋外部 `ATTENDEE`，避免靜默寄出外部會議邀請 |
 | **Ring 4: `dispatch`** | `--ring dispatch` | 將寄信、回覆、邀請或 RSVP 意圖送入 `pending_actions` 佇列 | 鎖定規範化 SHA-256 摘要並偵測陌生外部收件人、`Bcc` 與高熵密鑰；**核准動作絕不以 MCP 工具暴露** |
 
-### 進階設定
+### 進階設定：`fnox`、BYO Google OAuth、即時同步與外寄
 
-- **Gmail BYO GCP OAuth 精靈**（含將 OAuth 同意畫面切換至 **In Production** 以避免 7 天 `invalid_grant` 過期的完整步驟）：
+- **`fnox` 密鑰保險庫**（零明文憑證，支援 `fnox:<KEY>`）：
+  ```bash
+  wardbox auth fnox-init --provider keychain
+  ```
+- **Gmail BYO GCP OAuth 精靈與本機 PKCE 回呼授權**（將同意畫面切換至 **In Production** 以避免 7 天 `invalid_grant` 過期）：
   ```bash
   wardbox auth google --setup
+  wardbox auth google --client-id-ref fnox:WARDBOX_GOOGLE_CLIENT_ID --client-secret-ref fnox:WARDBOX_GOOGLE_CLIENT_SECRET --save-to-fnox WARDBOX_GOOGLE_REFRESH_TOKEN
+  ```
+- **即時 IMAP / JMAP / CalDAV 同步與核准後 SMTP / JMAP 外寄**：
+  ```bash
+  fnox exec -- wardbox sync --folder INBOX --limit 50
+  fnox exec -- wardbox outbox approve <id> --dispatch
   ```
 - **單帳號獨立代理**：於 `~/.config/wardbox/config.toml` 按帳號設定 `proxy_url = "socks5h://127.0.0.1:7890"`，`127.0.0.1` / `localhost` OAuth 回呼與 Proton Mail Bridge 會自動繞過代理。詳細範例請見 [`docs/mcp-configs.md`](docs/mcp-configs.md)。
 

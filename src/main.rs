@@ -1,20 +1,32 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
+use secrecy::ExposeSecret;
 
 use wardbox::calendar::{compute_free_busy, expand_events};
-use wardbox::config::{byo_google_oauth_guide, default_db_path, provider_presets};
+use wardbox::config::{
+    WardboxConfig, byo_google_oauth_guide, default_config_path, default_db_path,
+    generate_fnox_toml_template, provider_presets, resolve_secret_ref, store_secret_in_fnox,
+};
 use wardbox::demo::{run_demo, seed_sample_store};
+use wardbox::dispatch::dispatch_outbox_item;
+use wardbox::integrate::{
+    IntegrationTarget, generate_snippet, render_human_output, write_integration_config,
+};
 use wardbox::mcp::{generate_bearer_token, serve_http, serve_stdio};
-use wardbox::policy::CapabilityRing;
+use wardbox::policy::{CapabilityRing, normalize_email_addr};
 use wardbox::store::Store;
-use wardbox::sync::import_path_into_store;
+use wardbox::sync::{
+    DEFAULT_GOOGLE_OAUTH_SCOPES, SyncOptions, import_path_into_store, run_google_oauth_loopback,
+    sync_account,
+};
 use wardbox::web::serve_web;
 
 #[derive(Parser, Debug)]
@@ -131,10 +143,24 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Provider presets and BYO Google Cloud OAuth2 setup wizard
+    /// Provider presets, fnox secret templates, and BYO Google Cloud OAuth2 setup/loopback flow
     Auth {
         #[command(subcommand)]
         action: AuthCommands,
+    },
+    /// Sync live IMAP/JMAP mail and CalDAV calendars for configured accounts into local Turso store
+    Sync {
+        /// Optional account id from config.toml (syncs all configured accounts if omitted)
+        #[arg(long)]
+        account: Option<String>,
+        /// Mailbox folder to sync (default: INBOX)
+        #[arg(long, default_value = "INBOX")]
+        folder: String,
+        /// Maximum number of recent messages to fetch per account
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
     },
     /// Import local .eml or .ics files (or directories) through the full sanitizer pipeline
     Import {
@@ -155,9 +181,30 @@ enum Commands {
         /// Optional bind address (e.g. 127.0.0.1:8787) to serve Streamable HTTP instead of stdio
         #[arg(long)]
         http: Option<SocketAddr>,
-        /// Optional bearer token for Streamable HTTP (random ephemeral token generated if omitted)
+        /// Optional bearer / OAuth unlock token for Streamable HTTP (random ephemeral token generated if omitted)
         #[arg(long)]
         token: Option<String>,
+        /// Public HTTPS base URL for remote MCP OAuth 2.1 discovery (e.g. https://mail.example.com)
+        #[arg(long, env = "WARDBOX_MCP_PUBLIC_URL")]
+        public_url: Option<String>,
+    },
+    /// Generate or safely merge MCP & fnox integration configs for AI clients
+    Integrate {
+        #[arg(value_enum)]
+        target: IntegrationTarget,
+        #[arg(long, value_enum, default_value_t = CapabilityRing::Read)]
+        ring: CapabilityRing,
+        /// Wrap MCP stdio command with `fnox exec --` so secrets stay encrypted in fnox
+        #[arg(long)]
+        with_fnox: bool,
+        /// Safely merge the `wardbox` entry into the client's existing JSON/TOML config file
+        #[arg(long)]
+        write: bool,
+        /// Override destination path when used with --write
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Launch the localhost Astryx Mail, Calendar, Firewall & HITL Outbox Studio
     Ui {
@@ -193,6 +240,9 @@ enum OutboxCommands {
         digest: Option<String>,
         #[arg(long)]
         note: Option<String>,
+        /// Immediately transmit the approved item over JMAP/SMTP after SHA-256 verification
+        #[arg(long)]
+        dispatch: bool,
         #[arg(long)]
         sample: bool,
         #[arg(long)]
@@ -225,10 +275,40 @@ enum AuthCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Show BYO Google Cloud OAuth2 setup instructions (zero CASA Tier 2 cost)
+    /// Generate a commit-safe fnox.toml secret manifest for wardbox
+    FnoxInit {
+        /// Destination path for generated fnox.toml
+        #[arg(long, default_value = "fnox.toml")]
+        output: PathBuf,
+        /// Secret backend provider: keychain, age, 1password, or bitwarden
+        #[arg(long, default_value = "keychain")]
+        provider: String,
+        /// Overwrite existing file at --output
+        #[arg(long)]
+        force: bool,
+    },
+    /// Show BYO Google Cloud OAuth2 setup instructions or run loopback PKCE authorization
     Google {
+        /// Print the 6-step zero-CASA BYO GCP setup guide
         #[arg(long)]
         setup: bool,
+        /// Secret reference for personal Google OAuth Client ID (e.g. fnox:WARDBOX_GOOGLE_CLIENT_ID)
+        #[arg(long)]
+        client_id_ref: Option<String>,
+        /// Secret reference for personal Google OAuth Client Secret (e.g. fnox:WARDBOX_GOOGLE_CLIENT_SECRET)
+        #[arg(long)]
+        client_secret_ref: Option<String>,
+        /// Store returned refresh token directly into fnox under this key via stdin
+        #[arg(long)]
+        save_to_fnox: Option<String>,
+        /// Write returned refresh token to a chmod-600 file path
+        #[arg(long)]
+        save_to_file: Option<PathBuf>,
+        /// Do not attempt to auto-open the system browser
+        #[arg(long)]
+        no_browser: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -274,6 +354,7 @@ fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    let config_path = cli.config.unwrap_or_else(default_config_path);
     let store_opts = StoreOpts {
         db: cli.db,
         turso_url: cli.turso_url,
@@ -457,6 +538,7 @@ async fn main() -> Result<()> {
                 id,
                 digest,
                 note,
+                dispatch,
                 sample,
                 json,
             } => {
@@ -464,7 +546,44 @@ async fn main() -> Result<()> {
                 let updated = store
                     .approve_outbox(&id, digest.as_deref(), note.as_deref(), "human-cli")
                     .await?;
-                if json {
+                if dispatch {
+                    let cfg = WardboxConfig::load_from_path(&config_path)?;
+                    let from_norm = normalize_email_addr(&updated.payload.from);
+                    let account = cfg
+                        .accounts
+                        .iter()
+                        .find(|a| {
+                            a.id == updated.payload.account
+                                || normalize_email_addr(&a.email) == from_norm
+                        })
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "no account matching `{}` or `{}` in {}",
+                                updated.payload.account,
+                                updated.payload.from,
+                                config_path.display()
+                            )
+                        })?;
+                    let receipt =
+                        dispatch_outbox_item(&store, account, &updated, "human-cli").await?;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "item": store.get_outbox_item(&updated.id).await?,
+                                "receipt": receipt,
+                            }))?
+                        );
+                    } else {
+                        println!(
+                            "Approved & dispatched {} via {} (sha256={}, transport={})",
+                            receipt.outbox_id,
+                            receipt.protocol,
+                            receipt.sha256_digest,
+                            receipt.transport_info
+                        );
+                    }
+                } else if json {
                     println!("{}", serde_json::to_string_pretty(&updated)?);
                 } else {
                     println!("Approved {} (sha256={})", updated.id, updated.sha256_digest);
@@ -552,10 +671,179 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            AuthCommands::Google { setup: _ } => {
-                println!("{}", byo_google_oauth_guide());
+            AuthCommands::FnoxInit {
+                output,
+                provider,
+                force,
+            } => {
+                if output.exists() && !force {
+                    bail!(
+                        "{} already exists; pass --force to overwrite",
+                        output.display()
+                    );
+                }
+                if let Some(parent) = output.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                let template = generate_fnox_toml_template(&provider);
+                fs::write(&output, template)
+                    .with_context(|| format!("failed writing {}", output.display()))?;
+                println!(
+                    "Wrote commit-safe fnox manifest ({provider}) to {}",
+                    output.display()
+                );
+                println!("Store secrets via stdin (never CLI argv), e.g.:");
+                println!("  printf '%s' \"$SECRET\" | fnox set WARDBOX_IMAP_PASSWORD");
+            }
+            AuthCommands::Google {
+                setup,
+                client_id_ref,
+                client_secret_ref,
+                save_to_fnox,
+                save_to_file,
+                no_browser,
+                json,
+            } => {
+                if setup || (client_id_ref.is_none() && client_secret_ref.is_none()) {
+                    println!("{}", byo_google_oauth_guide());
+                } else {
+                    let id_ref = client_id_ref.as_deref().ok_or_else(|| {
+                        anyhow!("--client-id-ref is required (e.g. fnox:WARDBOX_GOOGLE_CLIENT_ID)")
+                    })?;
+                    let secret_ref = client_secret_ref.as_deref().ok_or_else(|| {
+                        anyhow!(
+                            "--client-secret-ref is required (e.g. fnox:WARDBOX_GOOGLE_CLIENT_SECRET)"
+                        )
+                    })?;
+                    let client_id = resolve_secret_ref(id_ref)?;
+                    let client_secret = resolve_secret_ref(secret_ref)?;
+                    let tokens = run_google_oauth_loopback(
+                        client_id.expose_secret(),
+                        client_secret.expose_secret(),
+                        DEFAULT_GOOGLE_OAUTH_SCOPES,
+                        !no_browser,
+                    )
+                    .await?;
+
+                    let mut saved_targets: Vec<String> = Vec::new();
+                    if let Some(fnox_key) = save_to_fnox.as_deref() {
+                        let refresh = tokens.refresh_token.as_deref().ok_or_else(|| {
+                            anyhow!(
+                                "Google did not return a refresh_token; ensure access_type=offline and revoke prior grant if retrying"
+                            )
+                        })?;
+                        store_secret_in_fnox(fnox_key, refresh, None, None, None)?;
+                        saved_targets.push(format!("fnox:{fnox_key}"));
+                    }
+                    if let Some(file_path) = save_to_file.as_deref() {
+                        let refresh = tokens.refresh_token.as_deref().ok_or_else(|| {
+                            anyhow!(
+                                "Google did not return a refresh_token; ensure access_type=offline and revoke prior grant if retrying"
+                            )
+                        })?;
+                        if let Some(parent) = file_path.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(file_path, format!("{refresh}\n")).with_context(|| {
+                            format!("failed writing refresh token to {}", file_path.display())
+                        })?;
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            fs::set_permissions(file_path, fs::Permissions::from_mode(0o600))?;
+                        }
+                        saved_targets.push(format!("file:{}", file_path.display()));
+                    }
+
+                    let summary = serde_json::json!({
+                        "authorized": true,
+                        "has_refresh_token": tokens.refresh_token.is_some(),
+                        "expires_in": tokens.expires_in,
+                        "scope": tokens.scope,
+                        "saved_to": saved_targets,
+                    });
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&summary)?);
+                    } else {
+                        println!(
+                            "BYO Google OAuth2 authorization succeeded (refresh_token={}).",
+                            if tokens.refresh_token.is_some() {
+                                "received"
+                            } else {
+                                "missing"
+                            }
+                        );
+                        for target in &saved_targets {
+                            println!("  Saved refresh token to {target}");
+                        }
+                        if saved_targets.is_empty() && tokens.refresh_token.is_some() {
+                            println!(
+                                "  Re-run with --save-to-fnox WARDBOX_GOOGLE_REFRESH_TOKEN or --save-to-file <PATH> to persist it safely."
+                            );
+                        }
+                    }
+                }
             }
         },
+        Commands::Sync {
+            account,
+            folder,
+            limit,
+            json,
+        } => {
+            let cfg = WardboxConfig::load_from_path(&config_path)?;
+            let targets: Vec<_> = match account.as_deref() {
+                Some(id) => {
+                    let matched: Vec<_> = cfg
+                        .accounts
+                        .iter()
+                        .filter(|a| a.id == id || a.email.eq_ignore_ascii_case(id))
+                        .collect();
+                    if matched.is_empty() {
+                        bail!("account `{id}` not found in {}", config_path.display());
+                    }
+                    matched
+                }
+                None => {
+                    if cfg.accounts.is_empty() {
+                        bail!("no accounts configured in {}", config_path.display());
+                    }
+                    cfg.accounts.iter().collect()
+                }
+            };
+            let store = open_store(&store_opts, false).await?;
+            let opts = SyncOptions {
+                folder,
+                limit,
+                ..SyncOptions::default()
+            };
+            let mut reports = Vec::with_capacity(targets.len());
+            for acc in targets {
+                reports.push(sync_account(&store, acc, &opts).await?);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&reports)?);
+            } else {
+                for rep in &reports {
+                    println!(
+                        "[{}] protocol={} emails={} events={} alerts={} bytes={}",
+                        rep.account_id,
+                        rep.mail_protocol.as_deref().unwrap_or("caldav-only"),
+                        rep.emails_synced,
+                        rep.events_synced,
+                        rep.alerts_caught,
+                        rep.bytes_transferred
+                    );
+                    for w in &rep.warnings {
+                        println!("  warning: {w}");
+                    }
+                }
+            }
+        }
         Commands::Import {
             path,
             kind,
@@ -581,13 +869,52 @@ async fn main() -> Result<()> {
             sample,
             http,
             token,
+            public_url,
         } => {
             let store = open_store(&store_opts, sample).await?;
             if let Some(addr) = http {
                 let bearer = token.unwrap_or_else(generate_bearer_token);
-                serve_http(store, ring, addr, bearer).await?;
+                serve_http(store, ring, addr, bearer, public_url).await?;
             } else {
                 serve_stdio(store, ring).await?;
+            }
+        }
+        Commands::Integrate {
+            target,
+            ring,
+            with_fnox,
+            write,
+            output,
+            json,
+        } => {
+            if write {
+                let res = write_integration_config(target, ring, with_fnox, output.as_deref())?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    let verb = if res.created {
+                        "Created"
+                    } else {
+                        "Merged into"
+                    };
+                    println!(
+                        "{verb} {} (target={}, ring={}, with_fnox={}).",
+                        res.path, res.target, res.ring, res.with_fnox
+                    );
+                }
+            } else if json {
+                if target == IntegrationTarget::All {
+                    let items: Vec<_> = IntegrationTarget::CONCRETE_TARGETS
+                        .iter()
+                        .map(|&t| generate_snippet(t, ring, with_fnox))
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&items)?);
+                } else {
+                    let snippet = generate_snippet(target, ring, with_fnox);
+                    println!("{}", serde_json::to_string_pretty(&snippet)?);
+                }
+            } else {
+                print!("{}", render_human_output(target, ring, with_fnox));
             }
         }
         Commands::Ui { sample, port, ring } => {
