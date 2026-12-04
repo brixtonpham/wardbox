@@ -608,7 +608,8 @@ async fn localhost_hitl_web_console_enforces_csp_token_and_approve_flow() {
     assert!(cal_html.contains("America/New_York"));
     assert!(cal_html.contains("Override"));
     assert!(cal_html.contains("UntrustedExternalInvite"));
-    assert!(cal_html.contains("Available Meeting Slots"));
+    assert!(cal_html.contains("Combined Day Timeline"));
+    assert!(cal_html.contains("Best Open Slots"));
 
     // Firewall, MCP, and Dark Theme views return 200 with strict CSP
     for (view, expected) in [

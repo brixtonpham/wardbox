@@ -426,15 +426,65 @@ fn render_flash_banner(
         })
         .unwrap_or_default();
 
+    let display = if message.starts_with("approved-") {
+        "Approved &amp; ready to send".to_string()
+    } else if message.starts_with("rejected-") {
+        "Blocked &amp; deleted safely".to_string()
+    } else {
+        format!(
+            "Action completed: <strong>{}</strong>",
+            html_escape(message)
+        )
+    };
+
     format!(
         r#"<div class="toast" role="status">
-            <div class="toast-msg">{check}<span>Action completed: <strong>{msg}</strong></span></div>
+            <div class="toast-msg">{check}<span><strong>{display}</strong></span></div>
             {undo_btn}
         </div>"#,
         check = ICON_CHECK,
-        msg = html_escape(message),
         undo_btn = undo_btn,
     )
+}
+
+fn human_warning_label(code: &str) -> &'static str {
+    match code {
+        "SECRET_LEAK_DETECTED" => "API key or secret found inside email",
+        "BCC_EXFIL_RISK" => "Hidden Bcc recipient detected",
+        "UNKNOWN_RECIPIENT" => "First-time recipient — double-check address",
+        "QUERY_URL_EXFIL" => "Suspicious link with hidden data parameters",
+        _ => "Safety check flagged this draft",
+    }
+}
+
+fn human_alert_label(kind: &AlertKind) -> &'static str {
+    match kind {
+        AlertKind::HiddenCss => "Hidden invisible text",
+        AlertKind::InvisibleUnicode => "Invisible Unicode command",
+        AlertKind::MarkdownImageExfil => "Hidden data-stealing image link",
+        AlertKind::TrackingPixel => "Hidden tracking pixel",
+        AlertKind::BoundarySpoofAttempt => "Fake AI system instruction",
+        AlertKind::UntrustedExternalInvite => "Unverified external calendar invite",
+    }
+}
+
+fn human_action_kind(kind: &str) -> &'static str {
+    match kind {
+        "reply_email" => "Email Reply",
+        "send_email" => "New Email",
+        "calendar_invite" => "Calendar Invite",
+        "calendar_rsvp" => "Calendar RSVP",
+        _ => "Outbound Draft",
+    }
+}
+
+fn is_personal_calendar(cal_id: &str) -> bool {
+    let lower = cal_id.to_lowercase();
+    lower.contains("personal")
+        || lower.contains("home")
+        || lower.contains("icloud")
+        || lower.contains("apple")
+        || lower.contains("family")
 }
 
 async fn render_outbox_view(
@@ -489,11 +539,11 @@ async fn render_outbox_view(
     } else {
         for item in filtered {
             let status_badge = match item.status.as_str() {
-                "pending" => r#"<span class="badge badge-high">pending</span>"#,
-                "approved" => r#"<span class="badge badge-safe">approved</span>"#,
-                "dispatched" => r#"<span class="badge badge-dispatched">dispatched</span>"#,
-                "rejected" => r#"<span class="badge badge-crit">rejected</span>"#,
-                _ => r#"<span class="badge badge-neutral">unknown</span>"#,
+                "pending" => r#"<span class="badge badge-high">Waiting for your OK</span>"#,
+                "approved" => r#"<span class="badge badge-safe">Approved</span>"#,
+                "dispatched" => r#"<span class="badge badge-dispatched">Sent</span>"#,
+                "rejected" => r#"<span class="badge badge-crit">Blocked</span>"#,
+                _ => r#"<span class="badge badge-neutral">Unknown</span>"#,
             };
 
             let mut warning_badges = String::new();
@@ -504,16 +554,17 @@ async fn render_outbox_view(
                     RiskSeverity::High => "badge badge-high",
                     RiskSeverity::Medium => "badge badge-info",
                 };
+                let label = human_warning_label(&w.code);
                 let _ = write!(
                     warning_badges,
-                    r#"<span class="{cls}">{}</span>"#,
-                    html_escape(&w.code)
+                    r#"<span class="{cls}" title="{code}">{label}</span>"#,
+                    code = html_escape(&w.code),
                 );
                 let _ = write!(
                     warning_reasons,
-                    r#"<li><strong>{}</strong>: {}</li>"#,
-                    html_escape(&w.code),
-                    html_escape(&w.message)
+                    r#"<li><strong>{label}</strong> <span class="muted">({code})</span>: {msg}</li>"#,
+                    code = html_escape(&w.code),
+                    msg = html_escape(&w.message)
                 );
             }
 
@@ -560,13 +611,13 @@ async fn render_outbox_view(
                             <input type="hidden" name="digest" value="{dig}">
                             <input type="hidden" name="theme" value="{theme}">
                             <input type="hidden" name="status" value="{st}">
-                            <button type="submit" class="btn btn-primary">{check}<span>Approve &amp; Seal Digest</span></button>
+                            <button type="submit" class="btn btn-primary">{check}<span>Approve &amp; Send</span></button>
                         </form>
                         <form method="POST" action="/outbox/{id}/reject" class="inline-form">
                             <input type="hidden" name="token" value="{tok}">
                             <input type="hidden" name="theme" value="{theme}">
                             <input type="hidden" name="status" value="{st}">
-                            <button type="submit" class="btn btn-danger">{x}<span>Reject</span></button>
+                            <button type="submit" class="btn btn-danger">{x}<span>Block &amp; Delete</span></button>
                         </form>
                     </div>"#,
                     id = html_escape(&item.id),
@@ -600,9 +651,15 @@ async fn render_outbox_view(
                     .filter(|n| !n.is_empty())
                     .map(|n| format!(r#"<span class="muted">&middot; {}</span>"#, html_escape(n)))
                     .unwrap_or_default();
+                let human_st = match item.status.as_str() {
+                    "approved" => "Approved",
+                    "dispatched" => "Sent",
+                    "rejected" => "Blocked",
+                    other => other,
+                };
                 format!(
                     r#"<div class="decision-foot">Status: <strong>{}</strong> {approver} {decided} {note}</div>"#,
-                    html_escape(&item.status)
+                    html_escape(human_st)
                 )
             };
 
@@ -613,11 +670,10 @@ async fn render_outbox_view(
                 r#"<article class="card">
                     <div class="card-head">
                         <div class="card-id-group">
-                            <span class="mono-id tab-num">{id}</span>
-                            <span class="badge badge-neutral">{kind}</span>
+                            <span class="badge badge-neutral">{kind_label}</span>
                             {status_badge}
+                            <span class="muted">Drafted by your AI</span>
                         </div>
-                        <span class="digest-pill tab-num" title="{full_digest}">SHA-256: {short_digest}</span>
                     </div>
                     <dl class="meta-grid">
                         <div class="meta-pair"><dt>From</dt><dd>{from}</dd></div>
@@ -631,9 +687,13 @@ async fn render_outbox_view(
                         <iframe class="preview-frame" sandbox="" srcdoc="{srcdoc}"></iframe>
                     </div>
                     {actions_html}
+                    <details class="card-tech">
+                        <summary>Verified fingerprint &amp; ID</summary>
+                        <div class="card-tech-body tab-num">ID: <code>{id}</code> &middot; SHA-256: <code title="{full_digest}">{short_digest}</code></div>
+                    </details>
                 </article>"#,
+                kind_label = human_action_kind(&item.kind),
                 id = html_escape(&item.id),
-                kind = html_escape(&item.kind),
                 full_digest = html_escape(&item.sha256_digest),
                 short_digest = html_escape(&short_digest),
                 from = html_escape(&item.payload.from),
@@ -699,34 +759,31 @@ async fn render_outbox_view(
         );
     }
 
+    let _ = mcp_bytes;
     format!(
         r#"<div class="page-head">
             <div>
-                <h1>Pending Outbox Queue</h1>
-                <p class="page-sub">wardbox HITL Approval Console &middot; SHA-256 sealed outbound queue requiring explicit human sign-off</p>
+                <h1>Waiting to Send</h1>
+                <p class="page-sub">Your AI drafts emails and invites &mdash; nothing leaves your computer until you click Approve &amp; Send.</p>
             </div>
         </div>
 
-        <section class="telemetry-strip" aria-label="Workspace telemetry">
+        <section class="telemetry-strip telemetry-3" aria-label="Workspace summary">
             <div class="telemetry-cell">
-                <span class="telemetry-k">Pending Outbox</span>
+                <span class="telemetry-k">Waiting for OK</span>
                 <span class="telemetry-v tab-num">{pending}</span>
             </div>
             <div class="telemetry-cell">
-                <span class="telemetry-k">Firewall Alerts Caught</span>
+                <span class="telemetry-k">Hidden Traps Blocked</span>
                 <span class="telemetry-v tab-num">{alerts}</span>
             </div>
             <div class="telemetry-cell">
-                <span class="telemetry-k">Local Messages</span>
+                <span class="telemetry-k">Saved Emails</span>
                 <span class="telemetry-v tab-num">{messages}</span>
-            </div>
-            <div class="telemetry-cell">
-                <span class="telemetry-k">MCP Schema</span>
-                <span class="telemetry-v tab-num">{mcp_kb:.2} KB</span>
             </div>
         </section>
 
-        <div class="filter-bar" role="navigation" aria-label="Outbox status filter">
+        <div class="filter-bar" role="navigation" aria-label="Draft status filter">
             {filter_pills}
         </div>
 
@@ -736,12 +793,12 @@ async fn render_outbox_view(
 
         <section class="section-block">
             <div class="section-head">
-                <h2>Recent Sanitization Alerts</h2>
-                <a class="btn btn-ghost btn-sm" href="{firewall_href}">View all in Firewall &rarr;</a>
+                <h2>Recently Blocked Email Traps</h2>
+                <a class="btn btn-ghost btn-sm" href="{firewall_href}">View all in Blocked Traps &rarr;</a>
             </div>
             <div class="table-wrap">
                 <table>
-                    <thead><tr><th>Source</th><th>Subject / Summary</th><th>Vector</th><th>Details</th></tr></thead>
+                    <thead><tr><th>Source</th><th>Subject</th><th>Trap Found</th><th>What wardbox did</th></tr></thead>
                     <tbody>{alert_rows}</tbody>
                 </table>
             </div>
@@ -749,7 +806,6 @@ async fn render_outbox_view(
         pending = stats.pending_outbox,
         alerts = stats.sanitization_alerts,
         messages = stats.messages,
-        mcp_kb = mcp_bytes as f64 / 1024.0,
         firewall_href = html_escape(&nav.url_for_view(ActiveView::Firewall)),
     )
 }
@@ -937,16 +993,16 @@ async fn render_inbox_view(state: &WebState, nav: &NavCtx<'_>) -> String {
             for a in &msg.alerts {
                 let _ = write!(
                     items,
-                    r#"<li><strong>{:?}</strong> (<span class="tab-num">×{}</span>): {}</li>"#,
-                    a.kind,
-                    a.count,
-                    html_escape(&a.note)
+                    r#"<li><strong>{label}</strong> (<span class="tab-num">×{count}</span>): {note}</li>"#,
+                    label = human_alert_label(&a.kind),
+                    count = a.count,
+                    note = html_escape(&a.note)
                 );
             }
             let _ = write!(
                 alert_banner,
                 r#"<div class="soft-banner-crit">
-                    <div class="soft-banner-title">{icon}<span>Sanitizer Firewall stripped {count} prompt-injection vector(s)</span></div>
+                    <div class="soft-banner-title">{icon}<span>Blocked {count} hidden AI trap(s) before your AI read this email</span></div>
                     <ul class="reason-list">{items}</ul>
                 </div>"#,
                 icon = ICON_SHIELD,
@@ -1172,6 +1228,79 @@ async fn render_calendar_view(state: &WebState) -> String {
         }
     }
 
+    // Build a pure-CSS visual hourly day timeline (08:00 -> 19:00 = 11 hours * 48px = 528px)
+    const PX_PER_HOUR: f64 = 48.0;
+    const START_HOUR: i64 = 8;
+    const END_HOUR: i64 = 19;
+    let total_height_px = (END_HOUR - START_HOUR) as f64 * PX_PER_HOUR;
+
+    let mut hour_lines = String::new();
+    for h in START_HOUR..=END_HOUR {
+        let top = (h - START_HOUR) as f64 * PX_PER_HOUR;
+        let _ = write!(
+            hour_lines,
+            r#"<div class="tl-hour" style="top:{top:.1}px"><span class="tl-hour-lbl tab-num">{h:02}:00</span><span class="tl-hour-line"></span></div>"#
+        );
+    }
+
+    let mut timeline_blocks = String::new();
+    let day_start_min = START_HOUR * 60;
+    let day_end_min = END_HOUR * 60;
+    for slot in &freebusy.free_slots {
+        let s_min = (slot.start_utc.signed_duration_since(fb_start).num_minutes() + day_start_min)
+            .clamp(day_start_min, day_end_min);
+        let e_min = (slot.end_utc.signed_duration_since(fb_start).num_minutes() + day_start_min)
+            .clamp(day_start_min, day_end_min);
+        if e_min > s_min {
+            let top = (s_min - day_start_min) as f64 / 60.0 * PX_PER_HOUR + 2.0;
+            let height = ((e_min - s_min) as f64 / 60.0 * PX_PER_HOUR - 4.0).max(28.0);
+            let _ = write!(
+                timeline_blocks,
+                r#"<div class="tl-block tl-slot-free" style="top:{top:.1}px;height:{height:.1}px">
+                    <span class="tl-block-title">Free on all calendars</span>
+                    <span class="tl-block-meta tab-num">{s}&ndash;{e} &middot; {dur} min</span>
+                </div>"#,
+                s = slot.start_utc.format("%H:%M"),
+                e = slot.end_utc.format("%H:%M"),
+                dur = slot.duration_minutes,
+            );
+        }
+    }
+    for occ in &occurrences {
+        if occ.start_utc.date_naive() != fb_day {
+            continue;
+        }
+        let s_min = (occ.start_utc.signed_duration_since(fb_start).num_minutes() + day_start_min)
+            .clamp(day_start_min, day_end_min);
+        let e_min = (occ.end_utc.signed_duration_since(fb_start).num_minutes() + day_start_min)
+            .clamp(day_start_min, day_end_min);
+        if e_min > s_min {
+            let top = (s_min - day_start_min) as f64 / 60.0 * PX_PER_HOUR + 2.0;
+            let height = ((e_min - s_min) as f64 / 60.0 * PX_PER_HOUR - 4.0).max(32.0);
+            let personal = is_personal_calendar(&occ.calendar_id);
+            let cls = if personal {
+                "tl-block tl-event-personal"
+            } else {
+                "tl-block tl-event-work"
+            };
+            let kind_lbl = if personal { "Personal" } else { "Work" };
+            let _ = write!(
+                timeline_blocks,
+                r#"<div class="{cls}" style="top:{top:.1}px;height:{height:.1}px">
+                    <div class="tl-block-top">
+                        <span class="tl-block-title">{summary}</span>
+                        <span class="tl-kind-tag">{kind_lbl}</span>
+                    </div>
+                    <span class="tl-block-meta tab-num">{s}&ndash;{e} &middot; {cal}</span>
+                </div>"#,
+                summary = html_escape(&occ.summary),
+                s = occ.start_utc.format("%H:%M"),
+                e = occ.end_utc.format("%H:%M"),
+                cal = html_escape(&occ.calendar_id),
+            );
+        }
+    }
+
     let mut slots_html = String::new();
     if freebusy.free_slots.is_empty() {
         slots_html.push_str(r#"<p class="muted">No 45+ minute free slots in this window.</p>"#);
@@ -1180,8 +1309,8 @@ async fn render_calendar_view(state: &WebState) -> String {
             let _ = write!(
                 slots_html,
                 r#"<div class="slot-row">
-                    <span class="tab-num slot-time">{}&ndash;{} UTC</span>
-                    <span class="badge badge-safe tab-num">{} min</span>
+                    <span class="tab-num slot-time">{}&ndash;{}</span>
+                    <span class="badge badge-safe tab-num">{} min free</span>
                 </div>"#,
                 slot.start_utc.format("%H:%M"),
                 slot.end_utc.format("%H:%M"),
@@ -1195,7 +1324,7 @@ async fn render_calendar_view(state: &WebState) -> String {
         let _ = write!(
             busy_html,
             r#"<div class="slot-row slot-busy">
-                <span class="tab-num">{}&ndash;{} UTC</span>
+                <span class="tab-num">{}&ndash;{}</span>
                 <span class="muted tab-num">{} min busy</span>
             </div>"#,
             b.start_utc.format("%H:%M"),
@@ -1210,28 +1339,44 @@ async fn render_calendar_view(state: &WebState) -> String {
     format!(
         r#"<div class="page-head">
             <div>
-                <h1>Multi-Calendar Agenda &amp; Free/Busy</h1>
-                <p class="page-sub">RFC 5545 RRULE / EXDATE / RECURRENCE-ID expansion with CLDR timezone normalization</p>
+                <h1>Your Combined Calendar</h1>
+                <p class="page-sub">Work and personal calendars merged in one timeline so your AI never double-books you.</p>
             </div>
         </div>
         <div class="cal-grid">
             <section class="stack">
-                <div class="section-head">
-                    <h2>Expanded Occurrences (<span class="tab-num">{occ_count}</span>)</h2>
-                    <span class="muted tab-num">{win_start} &rarr; {win_end}</span>
+                <div class="card timeline-card">
+                    <div class="card-head">
+                        <div>
+                            <h2>Combined Day Timeline</h2>
+                            <p class="muted tab-num fb-window">{fb_day} &middot; Work + Personal merged</p>
+                        </div>
+                        <div class="tl-legend">
+                            <span class="tl-leg-item"><span class="tl-leg-dot tl-dot-work"></span>Work</span>
+                            <span class="tl-leg-item"><span class="tl-leg-dot tl-dot-personal"></span>Personal</span>
+                            <span class="tl-leg-item"><span class="tl-leg-dot tl-dot-free"></span>Open slot</span>
+                        </div>
+                    </div>
+                    <div class="timeline-canvas" style="height:{total_height_px:.0}px">
+                        {hour_lines}
+                        <div class="timeline-events">{timeline_blocks}</div>
+                    </div>
                 </div>
-                {agenda_cards}
+                <details class="card-tech">
+                    <summary>All upcoming events (<span class="tab-num">{occ_count}</span> &middot; {win_start} &rarr; {win_end})</summary>
+                    <div class="stack" style="margin-top:12px">{agenda_cards}</div>
+                </details>
             </section>
             <aside class="stack">
                 <div class="card">
                     <div class="card-head">
-                        <h2>Available Meeting Slots</h2>
-                        <span class="badge badge-info tab-num">&ge; 45 min</span>
+                        <h2>Best Open Slots</h2>
+                        <span class="badge badge-safe tab-num">&ge; 45 min</span>
                     </div>
-                    <p class="muted tab-num fb-window">Window: {fb_day} &middot; 08:00&ndash;19:00 UTC</p>
+                    <p class="muted tab-num fb-window">Free across every connected calendar</p>
                     <div class="slot-list">{slots_html}</div>
                     <div class="divider"></div>
-                    <h3 class="subhead">Merged Busy Blocks (<span class="tab-num">{busy_count}</span>)</h3>
+                    <h3 class="subhead">Busy Times (<span class="tab-num">{busy_count}</span>)</h3>
                     <div class="slot-list">{busy_html}</div>
                 </div>
             </aside>
@@ -1610,7 +1755,7 @@ fn render_shell(
     let nav_items = [
         (
             ActiveView::Outbox,
-            "Outbox",
+            "Waiting to Send",
             ICON_OUTBOX,
             stats.pending_outbox.to_string(),
         ),
@@ -1628,11 +1773,11 @@ fn render_shell(
         ),
         (
             ActiveView::Firewall,
-            "Firewall",
+            "Blocked Traps",
             ICON_SHIELD,
             stats.sanitization_alerts.to_string(),
         ),
-        (ActiveView::Mcp, "MCP", ICON_MCP, format!("{mcp_kb:.2} KB")),
+        (ActiveView::Mcp, "Connect AI", ICON_MCP, String::new()),
     ];
 
     let mut top_tabs = String::new();
@@ -1672,7 +1817,7 @@ fn render_shell(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>wardbox HITL Approval Console &mdash; Localhost Mail, Calendar &amp; Firewall Studio</title>
+<title>wardbox &mdash; Safe Mail &amp; Calendar for AI (wardbox HITL Approval Console)</title>
 <style>{css}</style>
 </head>
 <body>
@@ -1684,9 +1829,8 @@ fn render_shell(
     {top_tabs}
   </nav>
   <div class="header-right">
-    <span class="badge badge-info">Ring: {ring}</span>
     <a class="btn btn-secondary btn-sm" href="{theme_href}" title="Toggle light or dark theme">{theme_icon}<span>{theme_label}</span></a>
-    <span class="local-pill tab-num"><span class="local-dot" aria-hidden="true"></span>127.0.0.1</span>
+    <span class="local-pill" title="Runs strictly on 127.0.0.1"><span class="local-dot" aria-hidden="true"></span>Private &middot; Local</span>
   </div>
 </header>
 
@@ -1698,7 +1842,7 @@ fn render_shell(
         <input type="hidden" name="theme" value="{theme}">
         <input type="hidden" name="view" value="inbox">
         <span class="search-icon">{search_icon}</span>
-        <input type="search" name="q" value="{q}" placeholder="Search mail (EN/ZH/VI)..." class="pill-search" aria-label="Search local mail">
+        <input type="search" name="q" value="{q}" placeholder="Search emails..." class="pill-search" aria-label="Search local mail">
       </form>
       <nav class="side-nav" aria-label="Studio navigation">
         {side_nav}
@@ -1706,12 +1850,16 @@ fn render_shell(
     </div>
 
     <div class="sidebar-foot">
-      <dl class="rail-meta">
-        <div><dt>Accounts</dt><dd class="tab-num">{accounts}</dd></div>
-        <div><dt>Engine</dt><dd>Turso &middot; Local-First</dd></div>
-        <div><dt>MCP Schema</dt><dd class="tab-num">{mcp_kb:.2} KB <span class="muted">/ 551 KB</span></dd></div>
-        <div><dt>Search Cost</dt><dd class="tab-num">$0 / 1k</dd></div>
-      </dl>
+      <details class="tech-details">
+        <summary>Technical details</summary>
+        <dl class="rail-meta">
+          <div><dt>Safety Mode</dt><dd>Ring: {ring}</dd></div>
+          <div><dt>Accounts</dt><dd class="tab-num">{accounts}</dd></div>
+          <div><dt>Storage</dt><dd>Turso &middot; Local</dd></div>
+          <div><dt>MCP Schema</dt><dd class="tab-num">{mcp_kb:.2} KB <span class="muted">/ 551 KB</span></dd></div>
+          <div><dt>Host</dt><dd class="tab-num">127.0.0.1</dd></div>
+        </dl>
+      </details>
     </div>
   </aside>
 
@@ -2546,6 +2694,64 @@ th { font-size: 12px; font-weight: 600; color: var(--ink-muted); background: tra
 .slot-time { font-weight: 500; color: var(--ink); }
 .slot-busy { background: var(--surface-subtle); box-shadow: none; border: 0; }
 .divider { height: 1px; background: var(--hairline); margin: 18px 0; }
+.telemetry-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+
+/* Collapsible technical details — calm by default, full transparency on click */
+.tech-details, .card-tech {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+.tech-details summary, .card-tech summary {
+  cursor: pointer;
+  list-style: none;
+  font-weight: 500;
+  padding: 6px 2px;
+  user-select: none;
+}
+.tech-details summary::-webkit-details-marker, .card-tech summary::-webkit-details-marker { display: none; }
+.tech-details summary::before, .card-tech summary::before { content: "▸ "; font-size: 11px; }
+.tech-details[open] summary::before, .card-tech[open] summary::before { content: "▾ "; }
+.card-tech { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--hairline); }
+.card-tech-body { padding: 6px 0 2px; font-size: 12px; }
+
+/* Visual Unified Day Timeline (pure CSS, zero JS) */
+.timeline-card { padding: 20px 22px; }
+.tl-legend { display: flex; align-items: center; gap: 14px; font-size: 12.5px; color: var(--ink-secondary); }
+.tl-leg-item { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; }
+.tl-leg-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.tl-dot-work { background: #2563EB; }
+.tl-dot-personal { background: #DC2626; }
+.tl-dot-free { background: #10B981; }
+.timeline-canvas { position: relative; margin-top: 14px; width: 100%; }
+.tl-hour { position: absolute; left: 0; right: 0; display: flex; align-items: center; gap: 12px; transform: translateY(-50%); }
+.tl-hour-lbl { width: 44px; font-size: 12px; color: var(--ink-muted); text-align: right; flex-shrink: 0; }
+.tl-hour-line { flex: 1; height: 1px; background: var(--hairline); }
+.timeline-events { position: absolute; top: 0; bottom: 0; left: 56px; right: 0; }
+.tl-block {
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  border-radius: 10px;
+  padding: 7px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
+}
+.tl-block-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tl-block-title { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.2; }
+.tl-block-meta { font-size: 12px; color: var(--ink-secondary); }
+.tl-kind-tag { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; }
+.tl-event-work { background: rgba(37, 99, 235, 0.11); border-left: 3.5px solid #2563EB; }
+.tl-event-work .tl-kind-tag { background: rgba(37, 99, 235, 0.16); color: #1D4ED8; }
+.tl-event-personal { background: rgba(220, 38, 38, 0.10); border-left: 3.5px solid #DC2626; }
+.tl-event-personal .tl-kind-tag { background: rgba(220, 38, 38, 0.16); color: #B91C1C; }
+.tl-slot-free { background: rgba(16, 185, 129, 0.10); border: 1.5px dashed #10B981; }
+.tl-slot-free .tl-block-title { color: #047857; }
+[data-theme="dark"] .tl-event-work .tl-kind-tag { color: #93C5FD; }
+[data-theme="dark"] .tl-event-personal .tl-kind-tag { color: #FCA5A5; }
+[data-theme="dark"] .tl-slot-free .tl-block-title { color: #6EE7B7; }
 
 /* MCP View — borderless chips & code sheets */
 .tool-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
