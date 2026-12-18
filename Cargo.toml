@@ -20,7 +20,7 @@ base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
 clap = { version = "4", features = ["derive", "env"] }
-ego-tree = "0.10"
+ego-tree = "0.11"
 encoding_rs = "0.8"
 hex = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["tokio1", "tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
