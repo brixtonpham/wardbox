@@ -27,7 +27,7 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1", "to
 mail-parser = { version = "0.11", features = ["full_encoding"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks"] }
-scraper = "0.23"
+scraper = "0.29"
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
